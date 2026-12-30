@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -58,6 +59,21 @@ enum Commands {
         #[arg(long)]
         status: Option<String>,
     },
+    /// Re-queue a failed/interrupted item by id, or all failed items
+    Retry {
+        /// Queue item ID to retry
+        id: Option<i64>,
+        /// Re-queue all failed items
+        #[arg(long)]
+        failed: bool,
+    },
+    /// Remove a queue entry from the database (keeps any downloaded file)
+    Remove {
+        /// Queue item ID to remove
+        id: i64,
+    },
+    /// Update yt-dlp using `yt-dlp -U` and print the new version
+    Update,
 }
 
 fn main() -> Result<()> {
@@ -75,6 +91,9 @@ fn main() -> Result<()> {
         Commands::Run => cmd_run(),
         Commands::Get { url, quality } => cmd_get(&url, quality.as_deref()),
         Commands::List { status } => cmd_list(status.as_deref()),
+        Commands::Retry { id, failed } => cmd_retry(id, failed),
+        Commands::Remove { id } => cmd_remove(id),
+        Commands::Update => cmd_update(),
     }
 }
 
@@ -152,7 +171,7 @@ fn cmd_get(url: &str, quality_arg: Option<&str>) -> Result<()> {
     let item_id = ids
         .first()
         .copied()
-        .ok_or_else(|| anyhow::anyhow!("no downloadable video found for URL"))?;
+        .ok_or_else(|| anyhow!("no downloadable video found for URL"))?;
 
     queue::run_single_item(&h, &conn, &yt_dlp, ffmpeg.as_deref(), item_id, &interrupted)
 }
@@ -167,5 +186,79 @@ fn cmd_list(status: Option<&str>) -> Result<()> {
     }
     let items = db::list_items(&conn, status)?;
     queue::print_items(&items);
+    Ok(())
+}
+
+fn cmd_retry(id: Option<i64>, failed: bool) -> Result<()> {
+    let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
+
+    match (id, failed) {
+        (Some(item_id), false) => {
+            let item = db::get_item(&conn, item_id)?
+                .ok_or_else(|| anyhow!("queue item #{item_id} not found"))?;
+            if db::retry_item(&conn, item_id)? {
+                println!("Re-queued [#{item_id}] {}", item.title);
+            } else {
+                println!(
+                    "Item [#{item_id}] is already '{}' — nothing to retry.",
+                    item.status
+                );
+            }
+            Ok(())
+        }
+        (None, true) => {
+            let count = db::retry_all_failed(&conn)?;
+            println!("Re-queued {count} failed item(s).");
+            Ok(())
+        }
+        (Some(_), true) => Err(anyhow!("specify either an item ID or --failed, not both")),
+        (None, false) => Err(anyhow!("specify an item ID or --failed")),
+    }
+}
+
+fn cmd_remove(id: i64) -> Result<()> {
+    let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
+
+    match db::remove_item(&conn, id)? {
+        Some(item) => {
+            println!("Removed [#{id}] {} from queue.", item.title);
+            if let Some(fp) = item.file_path {
+                println!("Kept file on disk: {fp}");
+            }
+            Ok(())
+        }
+        None => Err(anyhow!("queue item #{id} not found")),
+    }
+}
+
+fn cmd_update() -> Result<()> {
+    let local_cfg = home::load_local_config().unwrap_or_default();
+    let yt_dlp = doctor::require_tool(&local_cfg.tools, "yt-dlp")?;
+
+    if doctor::looks_like_system_ytdlp(&yt_dlp) {
+        println!(
+            "warn: {} looks like a system package; self-update requires the standalone binary.",
+            yt_dlp.display()
+        );
+    }
+
+    println!("Updating {} ...", yt_dlp.display());
+    let status = Command::new(&yt_dlp)
+        .arg("-U")
+        .status()
+        .with_context(|| format!("failed to run {} -U", yt_dlp.display()))?;
+
+    if !status.success() {
+        return Err(anyhow!("yt-dlp -U exited with {status}"));
+    }
+
+    let ver_out = Command::new(&yt_dlp)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("failed to query {} --version", yt_dlp.display()))?;
+    let ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    println!("yt-dlp version: {ver}");
     Ok(())
 }

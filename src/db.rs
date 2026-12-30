@@ -265,6 +265,39 @@ pub fn mark_failed(conn: &Connection, id: i64, error: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn retry_item(conn: &Connection, id: i64) -> Result<bool> {
+    let changed = conn
+        .execute(
+            "UPDATE items
+             SET status = 'queued', attempts = 0, error = NULL, finished_at = NULL
+             WHERE id = ?1 AND status IN ('failed', 'downloading');",
+            params![id],
+        )
+        .context("failed to retry item")?;
+    Ok(changed > 0)
+}
+
+pub fn retry_all_failed(conn: &Connection) -> Result<usize> {
+    let changed = conn
+        .execute(
+            "UPDATE items
+             SET status = 'queued', attempts = 0, error = NULL, finished_at = NULL
+             WHERE status = 'failed';",
+            [],
+        )
+        .context("failed to retry failed items")?;
+    Ok(changed)
+}
+
+pub fn remove_item(conn: &Connection, id: i64) -> Result<Option<Item>> {
+    let item = get_item(conn, id)?;
+    if item.is_some() {
+        conn.execute("DELETE FROM items WHERE id = ?1;", params![id])
+            .context("failed to remove item from database")?;
+    }
+    Ok(item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +380,63 @@ mod tests {
     fn unix_timestamp_formats_iso_utc() {
         assert_eq!(unix_secs_to_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(unix_secs_to_iso(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn recover_retry_and_remove_item_behave_correctly() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                playlist TEXT,
+                quality TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                file_path TEXT,
+                added_at TEXT NOT NULL,
+                finished_at TEXT,
+                UNIQUE (video_id, quality)
+            );",
+        )
+        .unwrap();
+
+        let item = NewItem {
+            video_id: "vid1",
+            url: "https://youtu.be/vid1",
+            title: "Crash Test",
+            playlist: None,
+            quality: "720",
+        };
+        let id = match insert_item(&conn, &item).unwrap() {
+            InsertResult::Added(id) => id,
+            _ => panic!("expected insert"),
+        };
+
+        // Simulate crash mid-download.
+        mark_downloading(&conn, id).unwrap();
+        assert_eq!(get_item(&conn, id).unwrap().unwrap().status, "downloading");
+        assert_eq!(reset_downloading_to_queued(&conn).unwrap(), 1);
+        assert_eq!(get_item(&conn, id).unwrap().unwrap().status, "queued");
+
+        // Simulate exhausting attempts -> failed -> retry.
+        mark_failed(&conn, id, "boom").unwrap();
+        assert_eq!(get_item(&conn, id).unwrap().unwrap().status, "failed");
+        assert_eq!(retry_all_failed(&conn).unwrap(), 1);
+        let retried = get_item(&conn, id).unwrap().unwrap();
+        assert_eq!(retried.status, "queued");
+        assert_eq!(retried.attempts, 0);
+        assert!(retried.error.is_none());
+
+        // Single retry returns false when already queued.
+        assert!(!retry_item(&conn, id).unwrap());
+
+        // Remove returns the removed item and deletes row.
+        let removed = remove_item(&conn, id).unwrap().unwrap();
+        assert_eq!(removed.id, id);
+        assert!(get_item(&conn, id).unwrap().is_none());
     }
 }

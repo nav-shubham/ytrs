@@ -235,7 +235,7 @@ fn check_tool(spec: &ToolSpec, override_path: Option<&Path>) -> bool {
     true
 }
 
-fn looks_like_system_ytdlp(path: &Path) -> bool {
+pub fn looks_like_system_ytdlp(path: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
