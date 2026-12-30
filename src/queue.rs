@@ -174,8 +174,8 @@ pub fn run_single_item(
     let _lock = acquire_lock(home)?;
     recover_stale_downloads(conn)?;
 
-    let item = db::get_item(conn, item_id)?
-        .ok_or_else(|| anyhow!("queue item #{item_id} not found"))?;
+    let item =
+        db::get_item(conn, item_id)?.ok_or_else(|| anyhow!("queue item #{item_id} not found"))?;
 
     if item.status == "done" {
         if let Some(fp) = &item.file_path {
@@ -247,7 +247,10 @@ fn process_item_with_retries(
                 .as_deref()
                 .unwrap_or("exceeded maximum retry attempts");
             db::mark_failed(conn, item.id, err)?;
-            println!("[FAIL] [#{}] {} (max attempts reached)", item.id, item.title);
+            println!(
+                "[FAIL] [#{}] {} (max attempts reached)",
+                item.id, item.title
+            );
             return Ok(ItemRunResult::Failed);
         }
 

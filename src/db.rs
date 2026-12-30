@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: i64,
+    #[allow(dead_code)]
     pub video_id: String,
     pub url: String,
     pub title: String,
