@@ -98,7 +98,11 @@ fn cmd_get(url: &str, quality_arg: Option<&str>) -> Result<()> {
     std::fs::create_dir_all(&partial_dir)
         .with_context(|| format!("failed to create {}", partial_dir.display()))?;
 
-    println!("Downloading ({}) to {}", quality.as_str(), target_dir.display());
+    println!(
+        "Downloading ({}) to {}",
+        quality.as_str(),
+        target_dir.display()
+    );
     let req = ytdlp::DownloadRequest {
         yt_dlp: &yt_dlp,
         ffmpeg: ffmpeg.as_deref(),

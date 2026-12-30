@@ -693,7 +693,10 @@ mod tests {
         assert!(args.contains(&"mp4".to_string()));
         assert!(args.contains(&PROGRESS_DL_TEMPLATE.to_string()));
         assert!(args.contains(&PRINT_DONE_TEMPLATE.to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("https://youtu.be/abc"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://youtu.be/abc")
+        );
     }
 
     #[test]

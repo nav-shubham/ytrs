@@ -117,7 +117,10 @@ fn check_home(home: &Home) -> bool {
 }
 
 fn should_hint_fast_startup(err: &io::Error) -> bool {
-    matches!(err.kind(), io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied)
+    matches!(
+        err.kind(),
+        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied
+    )
 }
 
 fn probe_writable(dir: &Path) -> io::Result<()> {
