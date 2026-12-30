@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -102,7 +103,7 @@ fn check_home(home: &Home) -> bool {
         Ok(()) => println!("  [OK]   writable    : yes"),
         Err(err) => {
             println!("  [FAIL] writable    : no ({err})");
-            if cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") && should_hint_fast_startup(&err) {
                 println!(
                     "         hint: if this is a shared NTFS drive, disable Windows Fast Startup \
                      and do a full shutdown in Windows."
@@ -115,11 +116,28 @@ fn check_home(home: &Home) -> bool {
     ok
 }
 
-fn probe_writable(dir: &Path) -> Result<()> {
+fn should_hint_fast_startup(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied)
+}
+
+fn probe_writable(dir: &Path) -> io::Result<()> {
     let probe = dir.join(format!(".ytrs_write_probe_{}", std::process::id()));
     fs::write(&probe, b"ok")?;
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+/// Resolves an external tool path using local overrides first, then `PATH`.
+pub fn resolve_tool(overrides: &ToolOverrides, label: &str) -> Option<PathBuf> {
+    let override_path = get_override(overrides, label);
+    resolve_tool_path(label, override_path)
+}
+
+/// Resolves an external tool path or returns a helpful error.
+pub fn require_tool(overrides: &ToolOverrides, label: &str) -> Result<PathBuf> {
+    resolve_tool(overrides, label).ok_or_else(|| {
+        anyhow!("required tool '{label}' not found (run `ytrs doctor` to check setup)")
+    })
 }
 
 fn get_override<'a>(overrides: &'a ToolOverrides, label: &str) -> Option<&'a Path> {
