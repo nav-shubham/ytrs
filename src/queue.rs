@@ -6,12 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::db::{self, InsertResult, Item, NewItem};
-use crate::home::{self, Home};
-use crate::ytdlp::{self, DownloadOutcome, DownloadRequest, MetadataResult, Quality};
+use crate::cookies;
+use crate::db::{self, InsertResult, Item, ItemFile, NewItem};
+use crate::home::{self, Home, TelegramConfig};
+use crate::telegram;
+use crate::transcript;
+use crate::ytdlp::{
+    self, DownloadMode, DownloadOutcome, DownloadRequest, MetadataResult, OutputSet,
+};
 
 pub const LOCK_FILE: &str = ".ytrs.lock";
 pub const MAX_ATTEMPTS: i64 = 3;
+pub const NO_CAPTIONS_MARKER: &str = "no captions";
 
 /// Holds the OS-level exclusive lock file so only one downloader runs at a time.
 pub struct RunLock {
@@ -38,17 +44,37 @@ pub fn acquire_lock(home: &Home) -> Result<RunLock> {
     }
 }
 
+pub struct AddOptions<'a> {
+    pub outputs: &'a OutputSet,
+    pub quality: i64,
+    pub lang: Option<&'a str>,
+    pub keep_sponsors: bool,
+    pub use_cookies: bool,
+    pub playlist_flag: bool,
+}
+
 /// Adds a single video or playlist URL to the queue database.
-/// Returns the IDs of items added or already present (for `ytrs get`).
 pub fn add_url(
     conn: &Connection,
     yt_dlp: &Path,
     ffmpeg: Option<&Path>,
     url: &str,
-    quality: Quality,
-    playlist_flag: bool,
+    opts: &AddOptions<'_>,
 ) -> Result<Vec<i64>> {
-    let meta = ytdlp::fetch_flat_metadata(yt_dlp, ffmpeg, url, playlist_flag)?;
+    let cookies_path = if opts.use_cookies {
+        Some(cookies::require_cookies_path()?)
+    } else {
+        None
+    };
+
+    let meta = ytdlp::fetch_flat_metadata(
+        yt_dlp,
+        ffmpeg,
+        cookies_path.as_deref(),
+        url,
+        opts.playlist_flag,
+    )?;
+    let outputs_str = opts.outputs.to_canonical_string();
     let mut ids = Vec::new();
     let mut added = 0usize;
     let mut skipped_dup = 0usize;
@@ -60,18 +86,24 @@ pub fn add_url(
                 url: &entry.url,
                 title: &entry.title,
                 playlist: None,
-                quality: quality.as_str(),
+                outputs: &outputs_str,
+                quality: opts.quality,
+                lang: opts.lang,
+                keep_sponsors: opts.keep_sponsors,
+                use_cookies: opts.use_cookies,
             };
             match db::insert_item(conn, &new_item)? {
                 InsertResult::Added(id) => {
-                    println!("Added [#{id}] ({}) {}", quality.as_str(), entry.title);
+                    println!(
+                        "Added [#{id}] ({outputs_str}, q={}) {}",
+                        opts.quality, entry.title
+                    );
                     ids.push(id);
                 }
                 InsertResult::Duplicate { id, status } => {
                     println!(
-                        "Skipped [#{id}] (already {status}, {}) {}",
-                        quality.as_str(),
-                        entry.title
+                        "Skipped [#{id}] (already {status}, {outputs_str}, q={}) {}",
+                        opts.quality, entry.title
                     );
                     ids.push(id);
                 }
@@ -90,7 +122,11 @@ pub fn add_url(
                     url: &entry.url,
                     title: &entry.title,
                     playlist: Some(&folder_name),
-                    quality: quality.as_str(),
+                    outputs: &outputs_str,
+                    quality: opts.quality,
+                    lang: opts.lang,
+                    keep_sponsors: opts.keep_sponsors,
+                    use_cookies: opts.use_cookies,
                 };
                 match db::insert_item(conn, &new_item)? {
                     InsertResult::Added(id) => {
@@ -113,12 +149,14 @@ pub fn add_url(
     Ok(ids)
 }
 
-/// Processes all queued items sequentially, one at a time, until empty or interrupted.
+/// Processes queued items sequentially, respecting `daily_quota` unless `ignore_quota` is true.
 pub fn run_queue(
     home: &Home,
     conn: &Connection,
     yt_dlp: &Path,
     ffmpeg: Option<&Path>,
+    tg: Option<&TelegramConfig>,
+    ignore_quota: bool,
     interrupted: &AtomicBool,
 ) -> Result<()> {
     let _lock = acquire_lock(home)?;
@@ -127,11 +165,26 @@ pub fn run_queue(
     let mut processed = 0usize;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
+    let mut hit_quota = false;
 
     while let Some(item) = db::next_queued_item(conn)? {
         if interrupted.load(Ordering::SeqCst) {
             println!("Interrupted; exiting cleanly.");
             break;
+        }
+
+        if !ignore_quota && home.config.daily_quota > 0 {
+            let done_today = db::count_done_today(conn)?;
+            if done_today >= home.config.daily_quota {
+                hit_quota = true;
+                let msg = format!(
+                    "ytrs: daily quota reached ({done_today}/{} videos today). Remaining queued.",
+                    home.config.daily_quota
+                );
+                println!("{msg}");
+                telegram::notify_best_effort(tg, &msg);
+                break;
+            }
         }
 
         if processed > 0 && home.config.delay_seconds > 0 {
@@ -144,7 +197,7 @@ pub fn run_queue(
         }
 
         processed += 1;
-        match process_item_with_retries(home, conn, yt_dlp, ffmpeg, &item, interrupted)? {
+        match process_item_with_retries(home, conn, yt_dlp, ffmpeg, tg, &item, interrupted)? {
             ItemRunResult::Done => succeeded += 1,
             ItemRunResult::Failed => failed += 1,
             ItemRunResult::Interrupted => {
@@ -154,20 +207,26 @@ pub fn run_queue(
         }
     }
 
-    if processed == 0 {
+    let remaining = db::count_queued(conn)?;
+    if processed == 0 && !hit_quota {
         println!("Queue is empty.");
-    } else {
-        println!("Queue finished: {succeeded} done, {failed} failed.");
+    } else if processed > 0 {
+        let summary = format!(
+            "Queue finished: {succeeded} done, {failed} failed, {remaining} remaining."
+        );
+        println!("{summary}");
+        telegram::notify_best_effort(tg, &format!("ytrs: {summary}"));
     }
     Ok(())
 }
 
-/// Downloads a single specific item ID under the OS file lock.
+/// Downloads a single specific item ID under the OS file lock. Ignores quota, counts toward it.
 pub fn run_single_item(
     home: &Home,
     conn: &Connection,
     yt_dlp: &Path,
     ffmpeg: Option<&Path>,
+    tg: Option<&TelegramConfig>,
     item_id: i64,
     interrupted: &AtomicBool,
 ) -> Result<()> {
@@ -178,10 +237,10 @@ pub fn run_single_item(
         db::get_item(conn, item_id)?.ok_or_else(|| anyhow!("queue item #{item_id} not found"))?;
 
     if item.status == "done" {
-        if let Some(fp) = &item.file_path {
-            println!("Already downloaded [#{item_id}]: {fp}");
-        } else {
-            println!("Already downloaded [#{item_id}].");
+        let files = db::list_files_for_item(conn, item_id)?;
+        println!("Already downloaded [#{item_id}]:");
+        for f in files {
+            println!("  {}: {}", f.kind, f.path);
         }
         return Ok(());
     }
@@ -192,7 +251,7 @@ pub fn run_single_item(
         ));
     }
 
-    match process_item_with_retries(home, conn, yt_dlp, ffmpeg, &item, interrupted)? {
+    match process_item_with_retries(home, conn, yt_dlp, ffmpeg, tg, &item, interrupted)? {
         ItemRunResult::Done => Ok(()),
         ItemRunResult::Interrupted => {
             println!("Interrupted; item [#{item_id}] returned to queued.");
@@ -221,10 +280,11 @@ fn process_item_with_retries(
     conn: &Connection,
     yt_dlp: &Path,
     ffmpeg: Option<&Path>,
+    tg: Option<&TelegramConfig>,
     item: &Item,
     interrupted: &AtomicBool,
 ) -> Result<ItemRunResult> {
-    let quality = Quality::parse(&item.quality)?;
+    let outputs = OutputSet::parse(&item.outputs)?;
     let target_dir = match &item.playlist {
         Some(folder) => home.downloads_dir().join(folder),
         None => home.downloads_dir(),
@@ -234,6 +294,26 @@ fn process_item_with_retries(
         .with_context(|| format!("failed to create {}", target_dir.display()))?;
     fs::create_dir_all(&partial_dir)
         .with_context(|| format!("failed to create {}", partial_dir.display()))?;
+
+    let cookies_path = if item.use_cookies {
+        Some(cookies::require_cookies_path()?)
+    } else {
+        None
+    };
+
+    let skip_sponsors = home.config.skip_sponsors && !item.keep_sponsors;
+    let pref_lang = item
+        .lang
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let s = home.config.sub_lang.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
 
     let mut current_attempts = item.attempts;
     loop {
@@ -251,51 +331,58 @@ fn process_item_with_retries(
                 "[FAIL] [#{}] {} (max attempts reached)",
                 item.id, item.title
             );
+            telegram::notify_best_effort(tg, &format!("ytrs FAIL [#{0}] {1}", item.id, item.title));
             return Ok(ItemRunResult::Failed);
         }
 
         db::mark_downloading(conn, item.id)?;
         current_attempts += 1;
         println!(
-            "[#{id}] ({q}, attempt {attempt}/{MAX_ATTEMPTS}) {title}",
+            "[#{id}] ({out}, attempt {attempt}/{MAX_ATTEMPTS}) {title}",
             id = item.id,
-            q = quality.as_str(),
+            out = item.outputs,
             attempt = current_attempts,
             title = item.title
         );
 
-        let req = DownloadRequest {
+        match attempt_item_outputs(
+            home,
             yt_dlp,
             ffmpeg,
-            url: &item.url,
-            quality,
-            concurrent_fragments: home.config.concurrent_fragments,
-            target_dir: &target_dir,
-            partial_dir: &partial_dir,
-        };
-
-        match ytdlp::run_download(&req, interrupted)? {
-            DownloadOutcome::Done { filepath } => {
-                let rel = home::to_relative_db_path(&home.root, &filepath)
-                    .unwrap_or_else(|_| filepath.display().to_string());
-                db::mark_done(conn, item.id, &rel)?;
-                println!("[DONE] [#{}] {rel}", item.id);
+            cookies_path.as_deref(),
+            item,
+            &outputs,
+            pref_lang,
+            skip_sponsors,
+            &target_dir,
+            &partial_dir,
+            interrupted,
+        ) {
+            Ok(AttemptResult::Done(files)) => {
+                db::mark_done(conn, item.id, &files)?;
+                println!("[DONE] [#{}] {}", item.id, item.title);
+                for f in &files {
+                    println!("       {}: {}", f.kind, f.path);
+                }
+                if home.config.notify_each_video {
+                    telegram::notify_best_effort(
+                        tg,
+                        &format!("ytrs DONE [#{}] {}", item.id, item.title),
+                    );
+                }
                 return Ok(ItemRunResult::Done);
             }
-            DownloadOutcome::Interrupted => {
+            Ok(AttemptResult::Interrupted) => {
                 db::requeue_after_interrupt(conn, item.id)?;
                 return Ok(ItemRunResult::Interrupted);
             }
-            DownloadOutcome::Failed { stderr_tail, code } => {
-                let err_summary = if stderr_tail.is_empty() {
-                    format!(
-                        "yt-dlp exited with code {}",
-                        code.map(|c| c.to_string())
-                            .unwrap_or_else(|| "unknown".to_string())
-                    )
-                } else {
-                    stderr_tail
-                };
+            Ok(AttemptResult::Failed(err_summary)) | Err(err_summary) => {
+                if !item.use_cookies && ytdlp::needs_cookies_hint(&err_summary) {
+                    println!(
+                        "       hint: sign-in/age/members error detected — try: ytrs retry {} --cookies",
+                        item.id
+                    );
+                }
 
                 if current_attempts >= MAX_ATTEMPTS {
                     db::mark_failed(conn, item.id, &err_summary)?;
@@ -303,6 +390,15 @@ fn process_item_with_retries(
                     if let Some(last) = err_summary.lines().last() {
                         println!("       {last}");
                     }
+                    telegram::notify_best_effort(
+                        tg,
+                        &format!(
+                            "ytrs FAIL [#{}] {}: {}",
+                            item.id,
+                            item.title,
+                            err_summary.lines().last().unwrap_or("error")
+                        ),
+                    );
                     return Ok(ItemRunResult::Failed);
                 }
 
@@ -317,6 +413,293 @@ fn process_item_with_retries(
                 }
             }
         }
+    }
+}
+
+enum AttemptResult {
+    Done(Vec<ItemFile>),
+    Interrupted,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attempt_item_outputs(
+    home: &Home,
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    cookies_path: Option<&Path>,
+    item: &Item,
+    outputs: &OutputSet,
+    pref_lang: Option<&str>,
+    skip_sponsors: bool,
+    target_dir: &Path,
+    partial_dir: &Path,
+    interrupted: &AtomicBool,
+) -> std::result::Result<AttemptResult, String> {
+    let mut recorded: Vec<ItemFile> = Vec::new();
+
+    // Resolve caption track once from `-J` metadata when subs or transcript are requested.
+    let caption_choice = if outputs.subs || outputs.transcript {
+        let info = ytdlp::fetch_info_json(yt_dlp, ffmpeg, cookies_path, &item.url)
+            .map_err(|e| format!("{e:#}"))?;
+        let choice = ytdlp::choose_caption_track(&info, pref_lang);
+        if let Some(c) = &choice {
+            println!("       captions: {} (auto={})", c.lang, c.is_auto);
+        } else {
+            println!("       captions: none found (marking as no captions)");
+        }
+        choice
+    } else {
+        None
+    };
+
+    // 1. Video (optionally embedding chosen subs)
+    if outputs.video {
+        let embed_subs_lang = if outputs.subs {
+            caption_choice.as_ref().map(|c| c.lang.as_str())
+        } else {
+            None
+        };
+        let outcome = run_with_sponsorblock_fallback(
+            yt_dlp,
+            ffmpeg,
+            cookies_path,
+            &item.url,
+            DownloadMode::Video {
+                height: item.quality,
+                embed_subs_lang,
+            },
+            skip_sponsors,
+            home.config.concurrent_fragments,
+            target_dir,
+            partial_dir,
+            interrupted,
+        )?;
+        match outcome {
+            DownloadOutcome::Done { filepath: Some(fp) } => {
+                let rel = rel_path(&home.root, &fp);
+                recorded.push(ItemFile {
+                    kind: "video".to_string(),
+                    path: rel,
+                });
+            }
+            DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
+            DownloadOutcome::Failed { stderr_tail, code } => {
+                return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+            }
+            DownloadOutcome::Done { filepath: None } => {
+                return Ok(AttemptResult::Failed(
+                    "video download did not return a file path".to_string(),
+                ));
+            }
+        }
+
+        if outputs.subs {
+            if let Some(c) = &caption_choice {
+                let srts = ytdlp::find_files_by_video_id(target_dir, &item.video_id, "srt")
+                    .map_err(|e| format!("{e:#}"))?;
+                if let Some(srt) = srts.last() {
+                    recorded.push(ItemFile {
+                        kind: "subs".to_string(),
+                        path: rel_path(&home.root, srt),
+                    });
+                } else {
+                    return Ok(AttemptResult::Failed(format!(
+                        "expected .srt subtitle for {} [{}]",
+                        c.lang, item.video_id
+                    )));
+                }
+            } else {
+                recorded.push(ItemFile {
+                    kind: "subs".to_string(),
+                    path: NO_CAPTIONS_MARKER.to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. Standalone audio
+    if outputs.audio {
+        let outcome = run_with_sponsorblock_fallback(
+            yt_dlp,
+            ffmpeg,
+            cookies_path,
+            &item.url,
+            DownloadMode::Audio,
+            skip_sponsors,
+            home.config.concurrent_fragments,
+            target_dir,
+            partial_dir,
+            interrupted,
+        )?;
+        match outcome {
+            DownloadOutcome::Done { filepath: Some(fp) } => {
+                recorded.push(ItemFile {
+                    kind: "audio".to_string(),
+                    path: rel_path(&home.root, &fp),
+                });
+            }
+            DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
+            DownloadOutcome::Failed { stderr_tail, code } => {
+                return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+            }
+            DownloadOutcome::Done { filepath: None } => {
+                return Ok(AttemptResult::Failed(
+                    "audio download did not return a file path".to_string(),
+                ));
+            }
+        }
+    }
+
+    // 3. Standalone subs (when video was NOT requested)
+    if outputs.subs && !outputs.video {
+        if let Some(c) = &caption_choice {
+            let req = DownloadRequest {
+                yt_dlp,
+                ffmpeg,
+                cookies: cookies_path,
+                url: &item.url,
+                mode: DownloadMode::SubsOnly { lang: &c.lang },
+                skip_sponsors: false,
+                concurrent_fragments: home.config.concurrent_fragments,
+                target_dir,
+                partial_dir,
+            };
+            match ytdlp::run_download(&req, interrupted).map_err(|e| format!("{e:#}"))? {
+                DownloadOutcome::Done { .. } => {
+                    let srts = ytdlp::find_files_by_video_id(target_dir, &item.video_id, "srt")
+                        .map_err(|e| format!("{e:#}"))?;
+                    if let Some(srt) = srts.last() {
+                        recorded.push(ItemFile {
+                            kind: "subs".to_string(),
+                            path: rel_path(&home.root, srt),
+                        });
+                    } else {
+                        return Ok(AttemptResult::Failed(format!(
+                            "subtitle file not found after skip-download for [{}]",
+                            item.video_id
+                        )));
+                    }
+                }
+                DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
+                DownloadOutcome::Failed { stderr_tail, code } => {
+                    return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+                }
+            }
+        } else {
+            recorded.push(ItemFile {
+                kind: "subs".to_string(),
+                path: NO_CAPTIONS_MARKER.to_string(),
+            });
+        }
+    }
+
+    // 4. Transcript (separate skip-download json3 call -> .txt + .timestamped.txt -> delete json3)
+    if outputs.transcript {
+        if let Some(c) = &caption_choice {
+            let req = DownloadRequest {
+                yt_dlp,
+                ffmpeg,
+                cookies: cookies_path,
+                url: &item.url,
+                mode: DownloadMode::TranscriptOnly { lang: &c.lang },
+                skip_sponsors: false,
+                concurrent_fragments: home.config.concurrent_fragments,
+                target_dir,
+                partial_dir,
+            };
+            match ytdlp::run_download(&req, interrupted).map_err(|e| format!("{e:#}"))? {
+                DownloadOutcome::Done { .. } => {
+                    let json3s = ytdlp::find_files_by_video_id(target_dir, &item.video_id, "json3")
+                        .map_err(|e| format!("{e:#}"))?;
+                    let Some(json3_path) = json3s.last() else {
+                        return Ok(AttemptResult::Failed(format!(
+                            "json3 transcript not found for [{}]",
+                            item.video_id
+                        )));
+                    };
+                    let (txt_path, ts_path) = transcript::convert_json3_file(json3_path, &c.lang)
+                        .map_err(|e| format!("{e:#}"))?;
+                    recorded.push(ItemFile {
+                        kind: "transcript".to_string(),
+                        path: rel_path(&home.root, &txt_path),
+                    });
+                    recorded.push(ItemFile {
+                        kind: "transcript_ts".to_string(),
+                        path: rel_path(&home.root, &ts_path),
+                    });
+                }
+                DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
+                DownloadOutcome::Failed { stderr_tail, code } => {
+                    return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+                }
+            }
+        } else {
+            recorded.push(ItemFile {
+                kind: "transcript".to_string(),
+                path: NO_CAPTIONS_MARKER.to_string(),
+            });
+        }
+    }
+
+    Ok(AttemptResult::Done(recorded))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_sponsorblock_fallback(
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    cookies_path: Option<&Path>,
+    url: &str,
+    mode: DownloadMode<'_>,
+    skip_sponsors: bool,
+    concurrent_fragments: u32,
+    target_dir: &Path,
+    partial_dir: &Path,
+    interrupted: &AtomicBool,
+) -> std::result::Result<DownloadOutcome, String> {
+    let req = DownloadRequest {
+        yt_dlp,
+        ffmpeg,
+        cookies: cookies_path,
+        url,
+        mode,
+        skip_sponsors,
+        concurrent_fragments,
+        target_dir,
+        partial_dir,
+    };
+    let outcome = ytdlp::run_download(&req, interrupted).map_err(|e| format!("{e:#}"))?;
+    if skip_sponsors {
+        if let DownloadOutcome::Failed { stderr_tail, .. } = &outcome {
+            if ytdlp::is_sponsorblock_error(stderr_tail) {
+                eprintln!(
+                    "warn: SponsorBlock unreachable; retrying without --sponsorblock-remove."
+                );
+                let retry_req = DownloadRequest {
+                    skip_sponsors: false,
+                    ..req
+                };
+                return ytdlp::run_download(&retry_req, interrupted).map_err(|e| format!("{e:#}"));
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn rel_path(home_root: &Path, path: &Path) -> String {
+    home::to_relative_db_path(home_root, path).unwrap_or_else(|_| path.display().to_string())
+}
+
+fn format_failure(stderr_tail: String, code: Option<i32>) -> String {
+    if stderr_tail.is_empty() {
+        format!(
+            "yt-dlp exited with code {}",
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        )
+    } else {
+        stderr_tail
     }
 }
 
@@ -340,11 +723,11 @@ fn sleep_interruptible(duration: Duration, interrupted: &AtomicBool) -> bool {
     interrupted.load(Ordering::SeqCst)
 }
 
-/// Prints a compact formatted list of queue items.
-pub fn print_items(items: &[Item]) {
+/// Prints a compact formatted list of queue items and their output files.
+pub fn print_items(conn: &Connection, items: &[Item]) -> Result<()> {
     if items.is_empty() {
         println!("No matching items.");
-        return;
+        return Ok(());
     }
 
     for item in items {
@@ -353,13 +736,22 @@ pub fn print_items(items: &[Item]) {
             .as_deref()
             .map(|p| format!(" [{p}]"))
             .unwrap_or_default();
+        let ck = if item.use_cookies { " [cookies]" } else { "" };
         println!(
-            "#{:<4} {:<11} {:<5} tries={}/{} {}{}",
-            item.id, item.status, item.quality, item.attempts, MAX_ATTEMPTS, item.title, pl
+            "#{:<4} {:<11} {:<16} q={:<4} tries={}/{} {}{}{}",
+            item.id,
+            item.status,
+            item.outputs,
+            item.quality,
+            item.attempts,
+            MAX_ATTEMPTS,
+            item.title,
+            pl,
+            ck
         );
         if item.status == "done" {
-            if let Some(fp) = &item.file_path {
-                println!("      file: {fp}");
+            for f in db::list_files_for_item(conn, item.id)? {
+                println!("      {}: {}", f.kind, f.path);
             }
         } else if item.status == "failed" {
             if let Some(err) = &item.error {
@@ -369,6 +761,7 @@ pub fn print_items(items: &[Item]) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -12,23 +12,66 @@ pub const DB_FILE: &str = "ytrs.db";
 pub const DOWNLOADS_DIR: &str = "downloads";
 pub const PARTIAL_DIR: &str = ".partial";
 pub const LOCAL_CONFIG_FILE: &str = "local.toml";
+pub const COOKIES_FILE: &str = "cookies.txt";
+
+fn default_quality() -> String {
+    "720".to_string()
+}
+
+fn default_concurrent_fragments() -> u32 {
+    4
+}
+
+fn default_delay_seconds() -> u64 {
+    5
+}
+
+fn default_daily_quota() -> usize {
+    5
+}
+
+fn default_skip_sponsors() -> bool {
+    true
+}
 
 /// Shared config stored at `<home>/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedConfig {
+    #[serde(default = "default_quality")]
     pub default_quality: String,
+    #[serde(default = "default_concurrent_fragments")]
     pub concurrent_fragments: u32,
+    #[serde(default = "default_delay_seconds")]
     pub delay_seconds: u64,
+    #[serde(default = "default_daily_quota")]
+    pub daily_quota: usize,
+    #[serde(default)]
+    pub sub_lang: String,
+    #[serde(default = "default_skip_sponsors")]
+    pub skip_sponsors: bool,
+    #[serde(default)]
+    pub notify_each_video: bool,
 }
 
 impl Default for SharedConfig {
     fn default() -> Self {
         Self {
-            default_quality: "720".to_string(),
-            concurrent_fragments: 4,
-            delay_seconds: 5,
+            default_quality: default_quality(),
+            concurrent_fragments: default_concurrent_fragments(),
+            delay_seconds: default_delay_seconds(),
+            daily_quota: default_daily_quota(),
+            sub_lang: String::new(),
+            skip_sponsors: default_skip_sponsors(),
+            notify_each_video: false,
         }
     }
+}
+
+/// Per-OS Telegram notification credentials (stored only in local config).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramConfig {
+    pub bot_token: String,
+    pub chat_id: String,
 }
 
 /// Per-OS local config stored in the OS config directory.
@@ -37,6 +80,8 @@ pub struct LocalConfig {
     pub home: Option<PathBuf>,
     #[serde(default)]
     pub tools: ToolOverrides,
+    #[serde(default)]
+    pub telegram: Option<TelegramConfig>,
 }
 
 /// Optional per-OS tool binary path overrides (never stored in shared config).
@@ -74,11 +119,37 @@ impl Home {
     }
 }
 
-/// Returns the per-OS local config file path (`<config_dir>/local.toml`).
-pub fn local_config_path() -> Result<PathBuf> {
+/// Returns the per-OS local config directory.
+pub fn local_config_dir() -> Result<PathBuf> {
     let dirs = ProjectDirs::from("", "", "ytrs")
         .ok_or_else(|| anyhow!("could not determine OS config directory"))?;
-    Ok(dirs.config_dir().join(LOCAL_CONFIG_FILE))
+    Ok(dirs.config_dir().to_path_buf())
+}
+
+/// Returns the per-OS local config file path (`<config_dir>/local.toml`).
+pub fn local_config_path() -> Result<PathBuf> {
+    Ok(local_config_dir()?.join(LOCAL_CONFIG_FILE))
+}
+
+/// Returns the per-OS local cookies file path (`<config_dir>/cookies.txt`).
+pub fn local_cookies_path() -> Result<PathBuf> {
+    Ok(local_config_dir()?.join(COOKIES_FILE))
+}
+
+/// Sets file mode to `0600` on Unix systems. No-op on Windows.
+pub fn set_private_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(path, perms)
+            .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Reads the per-OS local config if present, otherwise returns defaults.
@@ -94,7 +165,7 @@ pub fn load_local_config() -> Result<LocalConfig> {
     Ok(cfg)
 }
 
-/// Saves the per-OS local config atomically-ish (creates parent directory first).
+/// Saves the per-OS local config with `0600` permissions on Linux.
 pub fn save_local_config(cfg: &LocalConfig) -> Result<PathBuf> {
     let path = local_config_path()?;
     if let Some(parent) = path.parent() {
@@ -104,6 +175,7 @@ pub fn save_local_config(cfg: &LocalConfig) -> Result<PathBuf> {
     let content = toml::to_string_pretty(cfg).context("failed to serialize local config")?;
     fs::write(&path, content)
         .with_context(|| format!("failed to write local config at {}", path.display()))?;
+    set_private_permissions(&path)?;
     Ok(path)
 }
 
@@ -176,7 +248,7 @@ pub fn load_shared_config(path: &Path) -> Result<SharedConfig> {
     Ok(cfg)
 }
 
-/// Loads an already-configured home (for `doctor`, etc.).
+/// Loads an already-configured home.
 pub fn load_home() -> Result<Home> {
     let (root, root_source) = resolve_home_root()?;
     let cfg_path = root.join(CONFIG_FILE);
@@ -193,7 +265,6 @@ pub fn load_home() -> Result<Home> {
 }
 
 /// Converts a path inside `home` into a DB-safe relative string using `/` separators.
-#[allow(dead_code)]
 pub fn to_relative_db_path(home: &Path, full_path: &Path) -> Result<String> {
     let rel = full_path.strip_prefix(home).with_context(|| {
         format!(
@@ -243,7 +314,6 @@ pub fn from_relative_db_path(home: &Path, rel: &str) -> PathBuf {
 ///
 /// Replaces Windows reserved characters (`<>:"/\|?*`), control chars, `%`, and `$`.
 /// Trims trailing dots and spaces, and prefixes Windows reserved device names.
-#[allow(dead_code)]
 pub fn sanitize_folder_name(name: &str) -> String {
     let mut cleaned = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -277,7 +347,6 @@ pub fn sanitize_folder_name(name: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn is_windows_reserved_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     matches!(
@@ -310,6 +379,19 @@ fn is_windows_reserved_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_config_loads_with_v2_defaults() {
+        let v1_toml = "default_quality = \"1080\"\nconcurrent_fragments = 2\ndelay_seconds = 3\n";
+        let cfg: SharedConfig = toml::from_str(v1_toml).unwrap();
+        assert_eq!(cfg.default_quality, "1080");
+        assert_eq!(cfg.concurrent_fragments, 2);
+        assert_eq!(cfg.delay_seconds, 3);
+        assert_eq!(cfg.daily_quota, 5);
+        assert_eq!(cfg.sub_lang, "");
+        assert!(cfg.skip_sponsors);
+        assert!(!cfg.notify_each_video);
+    }
 
     #[test]
     fn sanitize_strips_reserved_chars_and_trailing_dots() {

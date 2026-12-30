@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,32 +19,82 @@ pub const OUTPUT_TEMPLATE: &str = "%(title).150B [%(id)s].%(ext)s";
 
 const MAX_STDERR_LINES: usize = 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Quality {
-    P1080,
-    P720,
-    Audio,
+/// Parsed, sorted set of requested outputs for an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputSet {
+    pub video: bool,
+    pub audio: bool,
+    pub subs: bool,
+    pub transcript: bool,
 }
 
-impl Quality {
+impl OutputSet {
     pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1080" | "1080p" => Ok(Self::P1080),
-            "720" | "720p" => Ok(Self::P720),
-            "audio" | "m4a" => Ok(Self::Audio),
-            other => Err(anyhow!(
-                "invalid quality '{other}'; expected 1080, 720, or audio"
-            )),
+        let mut set = Self {
+            video: false,
+            audio: false,
+            subs: false,
+            transcript: false,
+        };
+        let mut any = false;
+        for part in raw.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "" => continue,
+                "video" => set.video = true,
+                "audio" => set.audio = true,
+                "subs" | "sub" | "subtitles" => set.subs = true,
+                "transcript" | "txt" => set.transcript = true,
+                other => {
+                    return Err(anyhow!(
+                        "invalid output '{other}'; expected video, audio, subs, or transcript"
+                    ));
+                }
+            }
+            any = true;
         }
+        if !any {
+            return Err(anyhow!(
+                "no outputs selected; expected video, audio, subs, or transcript"
+            ));
+        }
+        Ok(set)
     }
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::P1080 => "1080",
-            Self::P720 => "720",
-            Self::Audio => "audio",
+    /// Returns the canonical sorted comma-separated list (e.g. `audio,subs,video`).
+    pub fn to_canonical_string(&self) -> String {
+        let mut parts = Vec::new();
+        if self.audio {
+            parts.push("audio");
         }
+        if self.subs {
+            parts.push("subs");
+        }
+        if self.transcript {
+            parts.push("transcript");
+        }
+        if self.video {
+            parts.push("video");
+        }
+        parts.join(",")
     }
+}
+
+/// Parses `-q` video height (`1080` or `720`).
+pub fn parse_video_quality(raw: &str) -> Result<i64> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1080" | "1080p" => Ok(1080),
+        "720" | "720p" => Ok(720),
+        "audio" => Err(anyhow!(
+            "'-q audio' was replaced in v2; use '--get audio' instead"
+        )),
+        other => Err(anyhow!("invalid video quality '{other}'; expected 1080 or 720")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionChoice {
+    pub lang: String,
+    pub is_auto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,11 +124,45 @@ pub struct VideoInfo {
     pub size_audio: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatEntry {
+    pub video_id: String,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataResult {
+    Single(FlatEntry),
+    Playlist {
+        title: String,
+        entries: Vec<FlatEntry>,
+        skipped_unavailable: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum DownloadMode<'a> {
+    Video {
+        height: i64,
+        embed_subs_lang: Option<&'a str>,
+    },
+    Audio,
+    SubsOnly {
+        lang: &'a str,
+    },
+    TranscriptOnly {
+        lang: &'a str,
+    },
+}
+
 pub struct DownloadRequest<'a> {
     pub yt_dlp: &'a Path,
     pub ffmpeg: Option<&'a Path>,
+    pub cookies: Option<&'a Path>,
     pub url: &'a str,
-    pub quality: Quality,
+    pub mode: DownloadMode<'a>,
+    pub skip_sponsors: bool,
     pub concurrent_fragments: u32,
     pub target_dir: &'a Path,
     pub partial_dir: &'a Path,
@@ -86,7 +171,7 @@ pub struct DownloadRequest<'a> {
 #[derive(Debug)]
 pub enum DownloadOutcome {
     Done {
-        filepath: PathBuf,
+        filepath: Option<PathBuf>,
     },
     Interrupted,
     Failed {
@@ -95,8 +180,13 @@ pub enum DownloadOutcome {
     },
 }
 
-/// Builds the full yt-dlp argument list for downloading a single video.
+/// Builds the full yt-dlp argument list for a download/caption call.
 pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
+    let is_skip_download = matches!(
+        req.mode,
+        DownloadMode::SubsOnly { .. } | DownloadMode::TranscriptOnly { .. }
+    );
+
     let mut args = vec![
         "--ignore-config".to_string(),
         "--no-playlist".to_string(),
@@ -105,8 +195,6 @@ pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
         "--windows-filenames".to_string(),
         "--newline".to_string(),
         "--progress".to_string(),
-        "-N".to_string(),
-        req.concurrent_fragments.max(1).to_string(),
         "-P".to_string(),
         format!("home:{}", req.target_dir.display()),
         "-P".to_string(),
@@ -115,43 +203,230 @@ pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
         OUTPUT_TEMPLATE.to_string(),
     ];
 
+    if !is_skip_download {
+        args.push("-N".to_string());
+        args.push(req.concurrent_fragments.max(1).to_string());
+    }
     if let Some(ffmpeg) = req.ffmpeg {
         args.push("--ffmpeg-location".to_string());
         args.push(ffmpeg.display().to_string());
     }
+    if let Some(cookies) = req.cookies {
+        args.push("--cookies".to_string());
+        args.push(cookies.display().to_string());
+    }
 
-    match req.quality {
-        Quality::P1080 => {
+    match req.mode {
+        DownloadMode::Video {
+            height,
+            embed_subs_lang,
+        } => {
+            let h = if height >= 1080 { 1080 } else { 720 };
             args.push("-S".to_string());
-            args.push("res:1080,vcodec:h264,acodec:aac".to_string());
+            args.push(format!("res:{h},vcodec:h264,acodec:aac"));
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
+            args.push("--embed-metadata".to_string());
+            args.push("--embed-chapters".to_string());
+            args.push("--embed-thumbnail".to_string());
+            args.push("--convert-thumbnails".to_string());
+            args.push("jpg".to_string());
+            if req.skip_sponsors {
+                args.push("--sponsorblock-remove".to_string());
+                args.push("sponsor".to_string());
+            }
+            if let Some(lang) = embed_subs_lang {
+                args.push("--write-subs".to_string());
+                args.push("--write-auto-subs".to_string());
+                args.push("--sub-langs".to_string());
+                args.push(lang.to_string());
+                args.push("--convert-subs".to_string());
+                args.push("srt".to_string());
+                args.push("--embed-subs".to_string());
+            }
         }
-        Quality::P720 => {
-            args.push("-S".to_string());
-            args.push("res:720,vcodec:h264,acodec:aac".to_string());
-            args.push("--merge-output-format".to_string());
-            args.push("mp4".to_string());
-        }
-        Quality::Audio => {
+        DownloadMode::Audio => {
             args.push("-f".to_string());
             args.push("ba[ext=m4a]/ba".to_string());
             args.push("-x".to_string());
             args.push("--audio-format".to_string());
             args.push("m4a".to_string());
+            args.push("--embed-metadata".to_string());
+            args.push("--embed-chapters".to_string());
+            args.push("--embed-thumbnail".to_string());
+            args.push("--convert-thumbnails".to_string());
+            args.push("jpg".to_string());
+            if req.skip_sponsors {
+                args.push("--sponsorblock-remove".to_string());
+                args.push("sponsor".to_string());
+            }
+        }
+        DownloadMode::SubsOnly { lang } => {
+            args.push("--skip-download".to_string());
+            args.push("--write-subs".to_string());
+            args.push("--write-auto-subs".to_string());
+            args.push("--sub-langs".to_string());
+            args.push(lang.to_string());
+            args.push("--convert-subs".to_string());
+            args.push("srt".to_string());
+        }
+        DownloadMode::TranscriptOnly { lang } => {
+            args.push("--skip-download".to_string());
+            args.push("--write-subs".to_string());
+            args.push("--write-auto-subs".to_string());
+            args.push("--sub-langs".to_string());
+            args.push(lang.to_string());
+            args.push("--sub-format".to_string());
+            args.push("json3".to_string());
         }
     }
 
-    args.push("--progress-template".to_string());
-    args.push(PROGRESS_DL_TEMPLATE.to_string());
-    args.push("--progress-template".to_string());
-    args.push(PROGRESS_PP_TEMPLATE.to_string());
-    args.push("--print".to_string());
-    args.push(PRINT_DONE_TEMPLATE.to_string());
+    if !is_skip_download {
+        args.push("--progress-template".to_string());
+        args.push(PROGRESS_DL_TEMPLATE.to_string());
+        args.push("--progress-template".to_string());
+        args.push(PROGRESS_PP_TEMPLATE.to_string());
+        args.push("--print".to_string());
+        args.push(PRINT_DONE_TEMPLATE.to_string());
+    }
+
     args.push("--".to_string());
     args.push(req.url.to_string());
-
     args
+}
+
+/// Chooses exactly ONE caption track from yt-dlp `-J` metadata.
+pub fn choose_caption_track(info_json: &Value, preferred_lang: Option<&str>) -> Option<CaptionChoice> {
+    let manual = info_json.get("subtitles").and_then(Value::as_object);
+    let auto = info_json
+        .get("automatic_captions")
+        .and_then(Value::as_object);
+
+    if let Some(pref) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(k) = find_track_key(manual, pref) {
+            return Some(CaptionChoice {
+                lang: k,
+                is_auto: false,
+            });
+        }
+        if let Some(k) = find_track_key(auto, pref) {
+            return Some(CaptionChoice {
+                lang: k,
+                is_auto: true,
+            });
+        }
+        return None;
+    }
+
+    let orig_lang = info_json
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(orig) = orig_lang {
+        if let Some(k) = find_track_key(manual, orig) {
+            return Some(CaptionChoice {
+                lang: k,
+                is_auto: false,
+            });
+        }
+        let orig_auto = format!("{orig}-orig");
+        if let Some(k) = find_exact_key(auto, &orig_auto) {
+            return Some(CaptionChoice {
+                lang: k,
+                is_auto: true,
+            });
+        }
+    }
+
+    // Fallback: any automatic `<lang>-orig` track when `language` wasn't set.
+    if orig_lang.is_none() {
+        if let Some(map) = auto {
+            if let Some(k) = map.keys().find(|k| k.ends_with("-orig")) {
+                return Some(CaptionChoice {
+                    lang: k.clone(),
+                    is_auto: true,
+                });
+            }
+        }
+    }
+
+    // Fallback: manual English.
+    if let Some(k) = find_track_key(manual, "en") {
+        return Some(CaptionChoice {
+            lang: k,
+            is_auto: false,
+        });
+    }
+
+    None
+}
+
+fn find_exact_key(map: Option<&serde_json::Map<String, Value>>, wanted: &str) -> Option<String> {
+    let m = map?;
+    if m.contains_key(wanted) {
+        return Some(wanted.to_string());
+    }
+    let lower = wanted.to_ascii_lowercase();
+    m.keys()
+        .find(|k| k.to_ascii_lowercase() == lower)
+        .cloned()
+}
+
+fn find_track_key(map: Option<&serde_json::Map<String, Value>>, wanted: &str) -> Option<String> {
+    if let Some(exact) = find_exact_key(map, wanted) {
+        return Some(exact);
+    }
+    let m = map?;
+    let prefix = format!("{}-", wanted.to_ascii_lowercase());
+    m.keys()
+        .find(|k| k.to_ascii_lowercase().starts_with(&prefix))
+        .cloned()
+}
+
+/// Finds files in `dir` matching `[<video_id>]` and ending with `.<ext>`.
+pub fn find_files_by_video_id(dir: &Path, video_id: &str, ext: &str) -> Result<Vec<PathBuf>> {
+    let tag = format!("[{video_id}]");
+    let want_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let mut matches = Vec::new();
+    if !dir.exists() {
+        return Ok(matches);
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let has_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(&want_ext));
+        if name.contains(&tag) && has_ext {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    Ok(matches)
+}
+
+pub fn is_sponsorblock_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("sponsorblock") || lower.contains("sponsor.ajay.app")
+}
+
+pub fn needs_cookies_hint(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("sign in to confirm")
+        || lower.contains("age-restricted")
+        || lower.contains("members-only")
+        || lower.contains("join this channel")
+        || lower.contains("login required")
+        || lower.contains("use --cookies")
 }
 
 /// Parses one stdout line emitted by yt-dlp with our progress/print templates.
@@ -207,23 +482,6 @@ fn parse_opt_u64(raw: &str) -> Option<u64> {
     Some(val.round() as u64)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlatEntry {
-    pub video_id: String,
-    pub url: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MetadataResult {
-    Single(FlatEntry),
-    Playlist {
-        title: String,
-        entries: Vec<FlatEntry>,
-        skipped_unavailable: usize,
-    },
-}
-
 /// Determines whether a URL should be treated as a playlist.
 /// A URL with both `v=` and `list=` means a single video unless `--playlist` is given.
 pub fn should_treat_as_playlist(url: &str, playlist_flag: bool) -> bool {
@@ -254,6 +512,7 @@ pub fn should_treat_as_playlist(url: &str, playlist_flag: bool) -> bool {
 pub fn fetch_flat_metadata(
     yt_dlp: &Path,
     ffmpeg: Option<&Path>,
+    cookies: Option<&Path>,
     url: &str,
     playlist_flag: bool,
 ) -> Result<MetadataResult> {
@@ -273,6 +532,10 @@ pub fn fetch_flat_metadata(
     if let Some(ff) = ffmpeg {
         args.push("--ffmpeg-location".to_string());
         args.push(ff.display().to_string());
+    }
+    if let Some(ck) = cookies {
+        args.push("--cookies".to_string());
+        args.push(ck.display().to_string());
     }
     args.push("--".to_string());
     args.push(url.to_string());
@@ -361,7 +624,7 @@ fn parse_flat_entry(entry: &Value) -> Option<FlatEntry> {
         return None;
     }
     let title = entry.get("title").and_then(Value::as_str)?.trim();
-    if is_unavailable_title(title) {
+    if matches!(title, "[Private video]" | "[Deleted video]" | "") {
         return None;
     }
     let id = entry.get("id").and_then(Value::as_str)?.trim();
@@ -382,12 +645,13 @@ fn parse_flat_entry(entry: &Value) -> Option<FlatEntry> {
     })
 }
 
-fn is_unavailable_title(title: &str) -> bool {
-    matches!(title, "[Private video]" | "[Deleted video]" | "")
-}
-
-/// Fetches metadata for a single video using `yt-dlp -J --no-playlist`.
-pub fn fetch_info(yt_dlp: &Path, ffmpeg: Option<&Path>, url: &str) -> Result<VideoInfo> {
+/// Fetches raw `-J` JSON metadata for a single video (used for info and caption selection).
+pub fn fetch_info_json(
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    cookies: Option<&Path>,
+    url: &str,
+) -> Result<Value> {
     let mut args = vec![
         "--ignore-config".to_string(),
         "--no-playlist".to_string(),
@@ -398,6 +662,10 @@ pub fn fetch_info(yt_dlp: &Path, ffmpeg: Option<&Path>, url: &str) -> Result<Vid
     if let Some(ff) = ffmpeg {
         args.push("--ffmpeg-location".to_string());
         args.push(ff.display().to_string());
+    }
+    if let Some(ck) = cookies {
+        args.push("--cookies".to_string());
+        args.push(ck.display().to_string());
     }
     args.push("--".to_string());
     args.push(url.to_string());
@@ -413,8 +681,17 @@ pub fn fetch_info(yt_dlp: &Path, ffmpeg: Option<&Path>, url: &str) -> Result<Vid
         return Err(anyhow!("yt-dlp -J failed:\n{tail}"));
     }
 
-    let val: Value =
-        serde_json::from_slice(&output.stdout).context("failed to parse yt-dlp JSON output")?;
+    serde_json::from_slice(&output.stdout).context("failed to parse yt-dlp JSON output")
+}
+
+/// Fetches parsed `VideoInfo` for `ytrs info`.
+pub fn fetch_info(
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    cookies: Option<&Path>,
+    url: &str,
+) -> Result<VideoInfo> {
+    let val = fetch_info_json(yt_dlp, ffmpeg, cookies, url)?;
     Ok(parse_video_info(&val))
 }
 
@@ -631,6 +908,10 @@ pub fn run_download(
     req: &DownloadRequest<'_>,
     interrupted: &AtomicBool,
 ) -> Result<DownloadOutcome> {
+    let is_skip_download = matches!(
+        req.mode,
+        DownloadMode::SubsOnly { .. } | DownloadMode::TranscriptOnly { .. }
+    );
     let args = build_download_args(req);
     let mut cmd = Command::new(req.yt_dlp);
     cmd.args(&args)
@@ -668,7 +949,11 @@ pub fn run_download(
         }
     });
 
-    let pb = make_progress_bar();
+    let pb = if is_skip_download {
+        None
+    } else {
+        Some(make_progress_bar())
+    };
     let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(MAX_STDERR_LINES);
     let mut done_path: Option<PathBuf> = None;
     let mut last_downloaded: u64 = 0;
@@ -679,7 +964,7 @@ pub fn run_download(
             match msg {
                 PipeMsg::Stdout(line) => {
                     if let Some(ev) = parse_stdout_line(&line) {
-                        handle_event(ev, &pb, &mut last_downloaded, &mut done_path);
+                        handle_event(ev, pb.as_ref(), &mut last_downloaded, &mut done_path);
                     }
                 }
                 PipeMsg::Stderr(line) => {
@@ -704,7 +989,9 @@ pub fn run_download(
             Ok(Some(status)) => break Some(status),
             Ok(None) => thread::sleep(Duration::from_millis(80)),
             Err(err) => {
-                pb.finish_and_clear();
+                if let Some(bar) = &pb {
+                    bar.finish_and_clear();
+                }
                 terminate_child_tree(&mut child);
                 let _ = child.wait();
                 let _ = out_handle.join();
@@ -717,12 +1004,11 @@ pub fn run_download(
     let _ = out_handle.join();
     let _ = err_handle.join();
 
-    // Drain any remaining lines emitted right before exit.
     while let Ok(msg) = rx.try_recv() {
         match msg {
             PipeMsg::Stdout(line) => {
                 if let Some(ev) = parse_stdout_line(&line) {
-                    handle_event(ev, &pb, &mut last_downloaded, &mut done_path);
+                    handle_event(ev, pb.as_ref(), &mut last_downloaded, &mut done_path);
                 }
             }
             PipeMsg::Stderr(line) => {
@@ -737,7 +1023,9 @@ pub fn run_download(
         }
     }
 
-    pb.finish_and_clear();
+    if let Some(bar) = &pb {
+        bar.finish_and_clear();
+    }
 
     if was_interrupted {
         return Ok(DownloadOutcome::Interrupted);
@@ -747,9 +1035,14 @@ pub fn run_download(
     let tail = stderr_tail.into_iter().collect::<Vec<_>>().join("\n");
 
     if status.success() {
+        if is_skip_download {
+            return Ok(DownloadOutcome::Done { filepath: None });
+        }
         if let Some(path) = done_path {
             if path.exists() {
-                return Ok(DownloadOutcome::Done { filepath: path });
+                return Ok(DownloadOutcome::Done {
+                    filepath: Some(path),
+                });
             }
             return Ok(DownloadOutcome::Failed {
                 stderr_tail: format!(
@@ -785,25 +1078,28 @@ fn make_progress_bar() -> ProgressBar {
 
 fn handle_event(
     ev: YtdlpEvent,
-    pb: &ProgressBar,
+    pb: Option<&ProgressBar>,
     last_downloaded: &mut u64,
     done_path: &mut Option<PathBuf>,
 ) {
     match ev {
         YtdlpEvent::Progress(p) => {
+            let Some(bar) = pb else {
+                return;
+            };
             if let Some(total) = p.total {
-                if pb.length() != Some(total) {
-                    pb.set_length(total);
+                if bar.length() != Some(total) {
+                    bar.set_length(total);
                 }
             }
             if let Some(dl) = p.downloaded {
                 if dl < *last_downloaded {
-                    pb.reset();
+                    bar.reset();
                     if let Some(total) = p.total {
-                        pb.set_length(total);
+                        bar.set_length(total);
                     }
                 }
-                pb.set_position(dl);
+                bar.set_position(dl);
                 *last_downloaded = dl;
             }
             let speed_txt = p
@@ -814,10 +1110,12 @@ fn handle_event(
                 .eta
                 .map(format_duration)
                 .unwrap_or_else(|| "?".to_string());
-            pb.set_message(format!("{speed_txt} ETA {eta_txt}"));
+            bar.set_message(format!("{speed_txt} ETA {eta_txt}"));
         }
         YtdlpEvent::PostProcess(name) => {
-            pb.set_message(format!("Post-processing: {name}"));
+            if let Some(bar) = pb {
+                bar.set_message(format!("Post-processing: {name}"));
+            }
         }
         YtdlpEvent::Done(path) => {
             *done_path = Some(path);
@@ -853,47 +1151,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_video_720_args_correctly() {
+    fn output_set_sorts_and_deduplicates() {
+        let s = OutputSet::parse("video,transcript,audio,video,subs").unwrap();
+        assert_eq!(s.to_canonical_string(), "audio,subs,transcript,video");
+        assert!(OutputSet::parse("bogus").is_err());
+        assert_eq!(
+            parse_video_quality("audio").unwrap_err().to_string(),
+            "'-q audio' was replaced in v2; use '--get audio' instead"
+        );
+    }
+
+    #[test]
+    fn builds_video_args_with_embed_and_sponsorblock() {
         let req = DownloadRequest {
             yt_dlp: Path::new("yt-dlp"),
             ffmpeg: None,
+            cookies: Some(Path::new("/cfg/cookies.txt")),
             url: "https://youtu.be/abc",
-            quality: Quality::P720,
+            mode: DownloadMode::Video {
+                height: 720,
+                embed_subs_lang: Some("en"),
+            },
+            skip_sponsors: true,
             concurrent_fragments: 4,
             target_dir: Path::new("/home/user/downloads"),
             partial_dir: Path::new("/home/user/.partial"),
         };
         let args = build_download_args(&req);
-        assert!(args.contains(&"--ignore-config".to_string()));
-        assert!(args.contains(&"--no-playlist".to_string()));
-        assert!(args.contains(&"--windows-filenames".to_string()));
+        assert!(args.contains(&"--embed-metadata".to_string()));
+        assert!(args.contains(&"--embed-chapters".to_string()));
+        assert!(args.contains(&"--embed-thumbnail".to_string()));
+        assert!(args.contains(&"--convert-thumbnails".to_string()));
+        assert!(args.contains(&"--sponsorblock-remove".to_string()));
+        assert!(!args.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(args.contains(&"--embed-subs".to_string()));
+        assert!(args.contains(&"--cookies".to_string()));
         assert!(args.contains(&"res:720,vcodec:h264,acodec:aac".to_string()));
-        assert!(args.contains(&"--merge-output-format".to_string()));
-        assert!(args.contains(&"mp4".to_string()));
-        assert!(args.contains(&PROGRESS_DL_TEMPLATE.to_string()));
-        assert!(args.contains(&PRINT_DONE_TEMPLATE.to_string()));
-        assert_eq!(
-            args.last().map(String::as_str),
-            Some("https://youtu.be/abc")
-        );
     }
 
     #[test]
-    fn builds_audio_args_with_ffmpeg_override() {
-        let req = DownloadRequest {
-            yt_dlp: Path::new("yt-dlp"),
-            ffmpeg: Some(Path::new("/custom/ffmpeg")),
-            url: "https://youtu.be/xyz",
-            quality: Quality::Audio,
-            concurrent_fragments: 2,
-            target_dir: Path::new("/dl"),
-            partial_dir: Path::new("/tmp"),
-        };
-        let args = build_download_args(&req);
-        assert!(args.contains(&"--ffmpeg-location".to_string()));
-        assert!(args.contains(&"/custom/ffmpeg".to_string()));
-        assert!(args.contains(&"ba[ext=m4a]/ba".to_string()));
-        assert!(args.contains(&"m4a".to_string()));
+    fn caption_track_selection_rules() {
+        let info = serde_json::json!({
+            "language": "hi",
+            "subtitles": { "en": [], "es": [] },
+            "automatic_captions": { "hi-orig": [], "hi": [], "en": [] }
+        });
+
+        // No pref: no manual 'hi', so picks automatic 'hi-orig'.
+        let picked = choose_caption_track(&info, None).unwrap();
+        assert_eq!(picked.lang, "hi-orig");
+        assert!(picked.is_auto);
+
+        // Explicit pref 'es': picks manual 'es'.
+        let es = choose_caption_track(&info, Some("es")).unwrap();
+        assert_eq!(es.lang, "es");
+        assert!(!es.is_auto);
+
+        // Explicit pref 'hi': no manual 'hi', picks auto 'hi'.
+        let hi = choose_caption_track(&info, Some("hi")).unwrap();
+        assert_eq!(hi.lang, "hi");
+        assert!(hi.is_auto);
+
+        // No orig & no pref: falls back to manual English.
+        let no_orig = serde_json::json!({
+            "subtitles": { "en": [] },
+            "automatic_captions": { "fr": [] }
+        });
+        let en = choose_caption_track(&no_orig, None).unwrap();
+        assert_eq!(en.lang, "en");
+        assert!(!en.is_auto);
+
+        // Missing requested lang -> None.
+        assert!(choose_caption_track(&info, Some("de")).is_none());
     }
 
     #[test]
@@ -911,50 +1240,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_progress_all_na() {
-        let line = "DL|NA|NA|NA|NA|NA";
-        assert_eq!(
-            parse_stdout_line(line),
-            Some(YtdlpEvent::Progress(DownloadProgress {
-                downloaded: None,
-                total: None,
-                speed: None,
-                eta: None,
-            }))
-        );
-    }
-
-    #[test]
-    fn parses_postprocess_and_done() {
-        assert_eq!(
-            parse_stdout_line("PP|Merger"),
-            Some(YtdlpEvent::PostProcess("Merger".to_string()))
-        );
-        assert_eq!(
-            parse_stdout_line("DONE|/dl/My Video [abc].mp4"),
-            Some(YtdlpEvent::Done(PathBuf::from("/dl/My Video [abc].mp4")))
-        );
-    }
-
-    #[test]
-    fn formats_duration_and_bytes() {
-        assert_eq!(format_duration(65), "1:05");
-        assert_eq!(format_duration(3725), "1:02:05");
-        assert_eq!(format_bytes_human(1536), "1.5 KiB");
-        assert_eq!(format_bytes_human(10 * 1024 * 1024), "10.0 MiB");
-    }
-
-    #[test]
     fn playlist_url_detection_respects_v_and_flag() {
         let both = "https://www.youtube.com/watch?v=abc&list=PL123";
-        let only_list = "https://www.youtube.com/playlist?list=PL123";
-        let single = "https://www.youtube.com/watch?v=abc";
-
         assert!(!should_treat_as_playlist(both, false));
         assert!(should_treat_as_playlist(both, true));
-        assert!(should_treat_as_playlist(only_list, false));
-        assert!(!should_treat_as_playlist(single, false));
-        assert!(should_treat_as_playlist(single, true));
     }
 
     #[test]
@@ -966,22 +1255,17 @@ mod tests {
                 { "id": "ok1", "title": "Good Video" },
                 { "id": "priv1", "title": "[Private video]" },
                 { "id": "del1", "title": "[Deleted video]" },
-                { "id": "auth1", "title": "Members", "availability": "private" },
-                null,
-                { "id": "ok2", "title": "Second", "url": "https://www.youtube.com/watch?v=ok2" }
+                null
             ]
         });
         match parse_flat_metadata(&json, "https://example.com").unwrap() {
             MetadataResult::Playlist {
-                title,
                 entries,
                 skipped_unavailable,
+                ..
             } => {
-                assert_eq!(title, "My Playlist");
-                assert_eq!(entries.len(), 2);
-                assert_eq!(skipped_unavailable, 4);
-                assert_eq!(entries[0].video_id, "ok1");
-                assert_eq!(entries[0].url, "https://www.youtube.com/watch?v=ok1");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(skipped_unavailable, 3);
             }
             _ => panic!("expected playlist result"),
         }

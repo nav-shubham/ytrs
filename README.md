@@ -1,42 +1,63 @@
-# ytrs
+# ytrs (v2)
 
 A lightweight Rust CLI YouTube download queue manager that wraps `yt-dlp`, designed for dual-boot **Windows + Linux** laptops sharing a single NTFS drive.
 
 - No async runtime, no shell command strings (`std::process::Command` with argument arrays).
-- One SQLite database (`DELETE` journal mode, never WAL) and relative `/` paths so a playlist interrupted on one OS resumes cleanly on the other.
+- One SQLite database (`DELETE` journal mode, never WAL) with relative `/` paths so a playlist interrupted on one OS resumes cleanly on the other.
 - Prefers H.264/AAC MP4 for smooth playback on older hardware.
+- Embeds metadata, chapters, and JPEG thumbnails automatically, and strips SponsorBlock `sponsor` segments (without slow re-encoding).
 
 ## Commands
 
 ```text
-ytrs init <folder>                      Create or attach the shared home folder
-ytrs doctor                             Check tools, versions, and home writability
-ytrs info <url>                         Title, duration, qualities, approx size
-ytrs add <url> [-q 1080|720|audio] [--playlist]
-ytrs run                                Process the queue (one at a time)
-ytrs get <url> [-q 1080|720|audio]      Add and download just this link
-ytrs list [--status queued|done|failed] List queue items
-ytrs retry [id | --failed]              Re-queue failed/interrupted items
-ytrs remove <id>                        Remove queue entry (keeps downloaded file)
-ytrs update                             Run yt-dlp -U and print the new version
+ytrs init <folder>
+ytrs doctor
+ytrs info <url> [--cookies]
+ytrs add <url> | --file <links.txt> [--get video,audio,subs,transcript] [-q 1080|720] [--lang <code>] [--keep-sponsors] [--cookies] [--playlist]
+ytrs run [--ignore-quota]
+ytrs get <url> [--get video,audio,subs,transcript] [-q 1080|720] [--lang <code>] [--keep-sponsors] [--cookies]
+ytrs list [--status queued|downloading|done|failed]
+ytrs retry [id | --failed] [--cookies]
+ytrs remove <id>
+ytrs update
+ytrs cookies import <file> | status | remove
+ytrs telegram setup | test | off
 ```
+
+Notes:
+- `--get` accepts any comma-separated combination of `video`, `audio`, `subs`, `transcript` (default: `video`). It replaces v1's `-q audio`; `-q` now sets video height only (`1080` or `720`).
+- `--file` reads one URL per line, ignoring blank lines and `#` comments, reports bad lines, and continues.
+- `get` ignores `daily_quota` but counts toward today's quota once finished.
+- `transcript` parses `json3` captions into UTF-8 clean paragraphs (`<title> [<id>].<lang>.txt`) and timestamped lines (`<title> [<id>].<lang>.timestamped.txt`), then deletes the `.json3` file. Hindi and other scripts are preserved.
 
 ## Shared Home Layout
 
 ```text
 <home>/
-  config.toml    # default_quality, concurrent_fragments = 4, delay_seconds = 5
-  ytrs.db        # SQLite queue (DELETE journal mode)
-  downloads/     # Single videos & sanitized playlist subfolders
+  config.toml    # Shared defaults & behaviour
+  ytrs.db        # SQLite queue (schema v2, DELETE journal mode)
+  downloads/     # Finished videos, audio, subs, transcripts, playlist subfolders
   .partial/      # Temporary in-progress files
 ```
 
-Each OS stores only the pointer to `<home>` (and optional per-OS tool path overrides) in its local config file:
+Default `config.toml`:
+
+```toml
+default_quality = "720"
+concurrent_fragments = 4
+delay_seconds = 5
+daily_quota = 5           # distinct videos per local day, 0 = unlimited
+sub_lang = ""             # empty = video's original language
+skip_sponsors = true
+notify_each_video = false
+```
+
+Each OS stores only the pointer to `<home>`, optional absolute tool overrides, and optional Telegram credentials in its private local config file (`0600` on Linux):
 
 - **Linux:** `~/.config/ytrs/local.toml`
 - **Windows:** `%APPDATA%\ytrs\config\local.toml`
 
-Set `YTRS_HOME` to override the home location temporarily.
+Set `YTRS_HOME` to override `<home>` temporarily.
 
 Example `local.toml`:
 
@@ -44,11 +65,11 @@ Example `local.toml`:
 home = "/mnt/d/ytrs"
 
 [tools]
-# Optional per-OS overrides (never stored in shared config.toml)
-# yt_dlp = "/home/user/.local/bin/yt-dlp"
-# ffmpeg = "/home/user/.local/bin/ffmpeg"
-# ffprobe = "/home/user/.local/bin/ffprobe"
-# deno = "/home/user/.local/bin/deno"
+# Save absolute paths here when scheduling via cron (minimal PATH)
+yt_dlp = "/home/user/.local/bin/yt-dlp"
+ffmpeg = "/home/user/.local/bin/ffmpeg"
+ffprobe = "/home/user/.local/bin/ffprobe"
+deno = "/home/user/.local/bin/deno"
 ```
 
 ## Installing Required Tools
@@ -76,7 +97,7 @@ Ensure `~/.local/bin` (and `~/.deno/bin` if Deno installed there) is on your `PA
 
 ### Windows
 
-Using `winget` in PowerShell (or download binaries directly and place them on `PATH`):
+Using `winget` in PowerShell:
 
 ```powershell
 # 1. Official standalone yt-dlp
@@ -91,19 +112,68 @@ winget install Gyan.FFmpeg
 
 Restart your terminal and run `ytrs doctor`.
 
+## Cookies (Optional, Per-OS Only)
+
+Cookies are **off by default** and never stored on the shared drive. They are saved in the OS local config dir (`0600` on Linux) and filtered to keep only `youtube.com` entries (including `#HttpOnly_` cookies).
+
+To export cleanly with **Get cookies.txt LOCALLY**:
+
+1. Allow the extension to run in **private/incognito windows**.
+2. Open a new private window and sign in to YouTube.
+3. In the **same tab**, visit `https://www.youtube.com/robots.txt`.
+4. Export cookies using the extension.
+5. Close the private window immediately.
+6. Import on each OS:
+   ```bash
+   ytrs cookies import ~/Downloads/cookies.txt
+   ```
+7. **Delete the original exported `cookies.txt` right away.**
+
+Then use `--cookies` on `add`, `get`, `info`, or `retry <id> --cookies`. Manage with `ytrs cookies status` and `ytrs cookies remove`.
+
+## Telegram Notifications (Optional, Per-OS Only)
+
+```bash
+ytrs telegram setup   # prompts for bot token and chat ID (stored 0600 in local.toml)
+ytrs telegram test    # sends a test message
+ytrs telegram off     # disables notifications
+```
+
+`ytrs` notifies on final failures, daily quota reached, run summary (`done` / `failed` / `remaining`), and each video when `notify_each_video = true`.
+
+## Scheduling `ytrs run`
+
+### Linux (`cron`)
+
+`cron` runs with a minimal `PATH`, so first set absolute paths under `[tools]` in `~/.config/ytrs/local.toml` (see example above). Then edit `crontab -e`:
+
+```cron
+# Run every hour
+0 * * * * /home/<you>/.local/bin/ytrs run >> /home/<you>/.cache/ytrs-cron.log 2>&1
+```
+
+### Windows (Task Scheduler)
+
+1. Open **Task Scheduler** → **Create Basic Task**.
+2. Set your trigger (e.g. Daily or Hourly).
+3. Action: **Start a program**:
+   - Program/script: `C:\path\to\ytrs.exe`
+   - Add arguments: `run`
+4. Ensure `yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, and `deno.exe` are either on the user `PATH` or configured under `[tools]` in `%APPDATA%\ytrs\config\local.toml`.
+
 ## Dual-Boot Notes
 
 1. **Disable Windows Fast Startup** (`Control Panel -> Power Options -> Choose what the power buttons do -> uncheck Turn on fast startup`) and do a full shutdown before booting Linux, otherwise the shared NTFS partition mounts read-only.
 2. **Initialize once per OS** pointing at the same shared folder:
    - Linux: `ytrs init /mnt/d/ytrs`
    - Windows: `ytrs init D:\ytrs`
-3. **Resume across OSes:** If a playlist download is interrupted by Ctrl+C or a crash/power cut, the next `ytrs run` on either OS takes the OS file lock (`.ytrs.lock`), resets stale `downloading` rows back to `queued`, and continues where it left off.
+3. Existing v1 databases migrate automatically to v2 inside a single transaction using `PRAGMA user_version`.
 
 ## Building
 
-Prebuilt release binaries for both **Linux (`x86_64`)** and **Windows (`x86_64`)** are built automatically via GitHub Actions on every push to `main`.
+Prebuilt release binaries for **Linux (`x86_64`)** and **Windows (`x86_64`)** are built automatically via GitHub Actions on every push to `main`.
 
-If building locally, keep `CARGO_TARGET_DIR` on each OS's own native partition (not the shared NTFS drive):
+If building locally, keep `CARGO_TARGET_DIR` on each OS's native partition:
 
 ```bash
 # Linux
