@@ -7,6 +7,7 @@ use std::sync::Arc;
 mod db;
 mod doctor;
 mod home;
+mod queue;
 mod ytdlp;
 
 #[derive(Parser, Debug)]
@@ -30,13 +31,32 @@ enum Commands {
         /// YouTube video URL
         url: String,
     },
-    /// Download a single video (queued integration arrives in Step 3)
+    /// Add a video or playlist to the queue
+    Add {
+        /// YouTube video or playlist URL
+        url: String,
+        /// Desired quality: 1080, 720, or audio
+        #[arg(short = 'q', long = "quality")]
+        quality: Option<String>,
+        /// Treat a URL containing both v= and list= as a playlist
+        #[arg(long)]
+        playlist: bool,
+    },
+    /// Process queued downloads one at a time
+    Run,
+    /// Add and immediately download just this link
     Get {
         /// YouTube video URL
         url: String,
         /// Desired quality: 1080, 720, or audio
         #[arg(short = 'q', long = "quality")]
         quality: Option<String>,
+    },
+    /// List queue items
+    List {
+        /// Filter by status: queued, downloading, done, or failed
+        #[arg(long)]
+        status: Option<String>,
     },
 }
 
@@ -47,8 +67,25 @@ fn main() -> Result<()> {
         Commands::Init { folder } => cmd_init(folder),
         Commands::Doctor => doctor::run_doctor(),
         Commands::Info { url } => cmd_info(&url),
+        Commands::Add {
+            url,
+            quality,
+            playlist,
+        } => cmd_add(&url, quality.as_deref(), playlist),
+        Commands::Run => cmd_run(),
         Commands::Get { url, quality } => cmd_get(&url, quality.as_deref()),
+        Commands::List { status } => cmd_list(status.as_deref()),
     }
+}
+
+fn install_ctrlc_flag() -> Result<Arc<AtomicBool>> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&interrupted);
+    ctrlc::set_handler(move || {
+        flag.store(true, Ordering::SeqCst);
+    })
+    .context("failed to install Ctrl+C handler")?;
+    Ok(interrupted)
 }
 
 fn cmd_init(folder: PathBuf) -> Result<()> {
@@ -75,8 +112,9 @@ fn cmd_info(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_get(url: &str, quality_arg: Option<&str>) -> Result<()> {
+fn cmd_add(url: &str, quality_arg: Option<&str>, playlist: bool) -> Result<()> {
     let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
     let local_cfg = home::load_local_config().unwrap_or_default();
     let yt_dlp = doctor::require_tool(&local_cfg.tools, "yt-dlp")?;
     let ffmpeg = doctor::resolve_tool(&local_cfg.tools, "ffmpeg");
@@ -84,55 +122,50 @@ fn cmd_get(url: &str, quality_arg: Option<&str>) -> Result<()> {
     let quality_str = quality_arg.unwrap_or(&h.config.default_quality);
     let quality = ytdlp::Quality::parse(quality_str)?;
 
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&interrupted);
-    ctrlc::set_handler(move || {
-        flag.store(true, Ordering::SeqCst);
-    })
-    .context("failed to install Ctrl+C handler")?;
+    queue::add_url(&conn, &yt_dlp, ffmpeg.as_deref(), url, quality, playlist)?;
+    Ok(())
+}
 
-    let target_dir = h.downloads_dir();
-    let partial_dir = h.partial_dir();
-    std::fs::create_dir_all(&target_dir)
-        .with_context(|| format!("failed to create {}", target_dir.display()))?;
-    std::fs::create_dir_all(&partial_dir)
-        .with_context(|| format!("failed to create {}", partial_dir.display()))?;
+fn cmd_run() -> Result<()> {
+    let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
+    let local_cfg = home::load_local_config().unwrap_or_default();
+    let yt_dlp = doctor::require_tool(&local_cfg.tools, "yt-dlp")?;
+    let ffmpeg = doctor::resolve_tool(&local_cfg.tools, "ffmpeg");
+    let interrupted = install_ctrlc_flag()?;
 
-    println!(
-        "Downloading ({}) to {}",
-        quality.as_str(),
-        target_dir.display()
-    );
-    let req = ytdlp::DownloadRequest {
-        yt_dlp: &yt_dlp,
-        ffmpeg: ffmpeg.as_deref(),
-        url,
-        quality,
-        concurrent_fragments: h.config.concurrent_fragments,
-        target_dir: &target_dir,
-        partial_dir: &partial_dir,
-    };
+    queue::run_queue(&h, &conn, &yt_dlp, ffmpeg.as_deref(), &interrupted)
+}
 
-    match ytdlp::run_download(&req, &interrupted)? {
-        ytdlp::DownloadOutcome::Done { filepath } => {
-            let rel = home::to_relative_db_path(&h.root, &filepath)
-                .unwrap_or_else(|_| filepath.display().to_string());
-            println!("Done: {rel}");
-            Ok(())
-        }
-        ytdlp::DownloadOutcome::Interrupted => {
-            println!("Interrupted; exiting cleanly.");
-            Ok(())
-        }
-        ytdlp::DownloadOutcome::Failed { stderr_tail, code } => {
-            let exit_desc = code
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            if stderr_tail.is_empty() {
-                anyhow::bail!("yt-dlp failed (exit {exit_desc})");
-            } else {
-                anyhow::bail!("yt-dlp failed (exit {exit_desc}):\n{stderr_tail}");
-            }
+fn cmd_get(url: &str, quality_arg: Option<&str>) -> Result<()> {
+    let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
+    let local_cfg = home::load_local_config().unwrap_or_default();
+    let yt_dlp = doctor::require_tool(&local_cfg.tools, "yt-dlp")?;
+    let ffmpeg = doctor::resolve_tool(&local_cfg.tools, "ffmpeg");
+    let interrupted = install_ctrlc_flag()?;
+
+    let quality_str = quality_arg.unwrap_or(&h.config.default_quality);
+    let quality = ytdlp::Quality::parse(quality_str)?;
+
+    let ids = queue::add_url(&conn, &yt_dlp, ffmpeg.as_deref(), url, quality, false)?;
+    let item_id = ids
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("no downloadable video found for URL"))?;
+
+    queue::run_single_item(&h, &conn, &yt_dlp, ffmpeg.as_deref(), item_id, &interrupted)
+}
+
+fn cmd_list(status: Option<&str>) -> Result<()> {
+    let h = home::load_home()?;
+    let conn = db::init_db(&h.db_path())?;
+    if let Some(s) = status {
+        if !matches!(s, "queued" | "downloading" | "done" | "failed") {
+            anyhow::bail!("invalid status '{s}'; expected queued, downloading, done, or failed");
         }
     }
+    let items = db::list_items(&conn, status)?;
+    queue::print_items(&items);
+    Ok(())
 }

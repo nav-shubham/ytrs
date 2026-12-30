@@ -207,6 +207,185 @@ fn parse_opt_u64(raw: &str) -> Option<u64> {
     Some(val.round() as u64)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatEntry {
+    pub video_id: String,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataResult {
+    Single(FlatEntry),
+    Playlist {
+        title: String,
+        entries: Vec<FlatEntry>,
+        skipped_unavailable: usize,
+    },
+}
+
+/// Determines whether a URL should be treated as a playlist.
+/// A URL with both `v=` and `list=` means a single video unless `--playlist` is given.
+pub fn should_treat_as_playlist(url: &str, playlist_flag: bool) -> bool {
+    if playlist_flag {
+        return true;
+    }
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let query = query.split('#').next().unwrap_or(query);
+    let mut has_v = false;
+    let mut has_list = false;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "v" && !v.is_empty() {
+                has_v = true;
+            }
+            if k == "list" && !v.is_empty() {
+                has_list = true;
+            }
+        }
+    }
+    if has_v && has_list {
+        return false;
+    }
+    url.contains("/playlist") || has_list
+}
+
+/// Reads metadata using `yt-dlp -J --flat-playlist`.
+pub fn fetch_flat_metadata(
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    url: &str,
+    playlist_flag: bool,
+) -> Result<MetadataResult> {
+    let as_playlist = should_treat_as_playlist(url, playlist_flag);
+    let mut args = vec![
+        "--ignore-config".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+        "-J".to_string(),
+        "--flat-playlist".to_string(),
+    ];
+    if as_playlist {
+        args.push("--yes-playlist".to_string());
+    } else {
+        args.push("--no-playlist".to_string());
+    }
+    if let Some(ff) = ffmpeg {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ff.display().to_string());
+    }
+    args.push("--".to_string());
+    args.push(url.to_string());
+
+    let output = Command::new(yt_dlp)
+        .args(&args)
+        .output()
+        .with_context(|| format!("failed to run {}", yt_dlp.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = last_lines(&stderr, MAX_STDERR_LINES);
+        return Err(anyhow!("yt-dlp -J --flat-playlist failed:\n{tail}"));
+    }
+
+    let val: Value =
+        serde_json::from_slice(&output.stdout).context("failed to parse yt-dlp metadata JSON")?;
+    parse_flat_metadata(&val, url)
+}
+
+pub fn parse_flat_metadata(val: &Value, fallback_url: &str) -> Result<MetadataResult> {
+    let is_playlist = val.get("_type").and_then(Value::as_str) == Some("playlist")
+        || val.get("entries").and_then(Value::as_array).is_some();
+
+    if is_playlist {
+        let title = val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("playlist")
+            .to_string();
+        let raw_entries = val
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut entries = Vec::new();
+        let mut skipped_unavailable = 0usize;
+        for entry in raw_entries {
+            if let Some(parsed) = parse_flat_entry(entry) {
+                entries.push(parsed);
+            } else {
+                skipped_unavailable += 1;
+            }
+        }
+        return Ok(MetadataResult::Playlist {
+            title,
+            entries,
+            skipped_unavailable,
+        });
+    }
+
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("video metadata missing id"))?;
+    let title = val
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("(untitled)")
+        .to_string();
+    let url = val
+        .get("webpage_url")
+        .or_else(|| val.get("original_url"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_url)
+        .to_string();
+
+    Ok(MetadataResult::Single(FlatEntry {
+        video_id: id.to_string(),
+        url,
+        title,
+    }))
+}
+
+fn parse_flat_entry(entry: &Value) -> Option<FlatEntry> {
+    if entry.is_null() {
+        return None;
+    }
+    let availability = entry
+        .get("availability")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(availability, "private" | "needs_auth") {
+        return None;
+    }
+    let title = entry.get("title").and_then(Value::as_str)?.trim();
+    if is_unavailable_title(title) {
+        return None;
+    }
+    let id = entry.get("id").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let url = entry
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
+
+    Some(FlatEntry {
+        video_id: id.to_string(),
+        url,
+        title: title.to_string(),
+    })
+}
+
+fn is_unavailable_title(title: &str) -> bool {
+    matches!(title, "[Private video]" | "[Deleted video]" | "")
+}
+
 /// Fetches metadata for a single video using `yt-dlp -J --no-playlist`.
 pub fn fetch_info(yt_dlp: &Path, ffmpeg: Option<&Path>, url: &str) -> Result<VideoInfo> {
     let mut args = vec![
@@ -763,5 +942,48 @@ mod tests {
         assert_eq!(format_duration(3725), "1:02:05");
         assert_eq!(format_bytes_human(1536), "1.5 KiB");
         assert_eq!(format_bytes_human(10 * 1024 * 1024), "10.0 MiB");
+    }
+
+    #[test]
+    fn playlist_url_detection_respects_v_and_flag() {
+        let both = "https://www.youtube.com/watch?v=abc&list=PL123";
+        let only_list = "https://www.youtube.com/playlist?list=PL123";
+        let single = "https://www.youtube.com/watch?v=abc";
+
+        assert!(!should_treat_as_playlist(both, false));
+        assert!(should_treat_as_playlist(both, true));
+        assert!(should_treat_as_playlist(only_list, false));
+        assert!(!should_treat_as_playlist(single, false));
+        assert!(should_treat_as_playlist(single, true));
+    }
+
+    #[test]
+    fn flat_playlist_skips_private_and_deleted_entries() {
+        let json = serde_json::json!({
+            "_type": "playlist",
+            "title": "My Playlist",
+            "entries": [
+                { "id": "ok1", "title": "Good Video" },
+                { "id": "priv1", "title": "[Private video]" },
+                { "id": "del1", "title": "[Deleted video]" },
+                { "id": "auth1", "title": "Members", "availability": "private" },
+                null,
+                { "id": "ok2", "title": "Second", "url": "https://www.youtube.com/watch?v=ok2" }
+            ]
+        });
+        match parse_flat_metadata(&json, "https://example.com").unwrap() {
+            MetadataResult::Playlist {
+                title,
+                entries,
+                skipped_unavailable,
+            } => {
+                assert_eq!(title, "My Playlist");
+                assert_eq!(entries.len(), 2);
+                assert_eq!(skipped_unavailable, 4);
+                assert_eq!(entries[0].video_id, "ok1");
+                assert_eq!(entries[0].url, "https://www.youtube.com/watch?v=ok1");
+            }
+            _ => panic!("expected playlist result"),
+        }
     }
 }
