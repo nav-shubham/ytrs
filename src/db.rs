@@ -435,9 +435,11 @@ pub fn next_queued_item(conn: &Connection) -> Result<Option<Item>> {
 
 pub fn count_queued(conn: &Connection) -> Result<usize> {
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM items WHERE status = 'queued';", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE status = 'queued';",
+            [],
+            |r| r.get(0),
+        )
         .context("failed to count queued items")?;
     Ok(count.max(0) as usize)
 }

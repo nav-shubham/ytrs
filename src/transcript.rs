@@ -43,10 +43,7 @@ pub fn parse_json3(raw: &str) -> Result<Vec<CaptionCue>> {
         if text.is_empty() {
             continue;
         }
-        let start_ms = event
-            .get("tStartMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let start_ms = event.get("tStartMs").and_then(Value::as_u64).unwrap_or(0);
         cues.push(CaptionCue { start_ms, text });
     }
 

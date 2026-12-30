@@ -23,7 +23,10 @@ pub fn setup() -> Result<()> {
         chat_id,
     });
     let path = home::save_local_config(&local)?;
-    println!("Telegram settings saved to {} (private permissions).", path.display());
+    println!(
+        "Telegram settings saved to {} (private permissions).",
+        path.display()
+    );
     Ok(())
 }
 

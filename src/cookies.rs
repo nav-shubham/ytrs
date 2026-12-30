@@ -82,7 +82,10 @@ pub fn import_cookies(src_file: &Path) -> Result<()> {
         .with_context(|| format!("failed to write cookies to {}", dest.display()))?;
     home::set_private_permissions(&dest)?;
 
-    println!("Imported {count} youtube.com cookie(s) to {}", dest.display());
+    println!(
+        "Imported {count} youtube.com cookie(s) to {}",
+        dest.display()
+    );
     println!(
         "Important: delete the original exported file now ({}).",
         src_file.display()
@@ -109,8 +112,7 @@ pub fn show_status() -> Result<()> {
 pub fn remove_cookies() -> Result<()> {
     let path = home::local_cookies_path()?;
     if path.exists() {
-        fs::remove_file(&path)
-            .with_context(|| format!("failed to remove {}", path.display()))?;
+        fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
         println!("Removed cookies from {}", path.display());
     } else {
         println!("No cookies file to remove ({}).", path.display());

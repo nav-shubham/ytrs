@@ -409,7 +409,11 @@ fn cmd_retry(id: Option<i64>, failed: bool, use_cookies: bool) -> Result<()> {
             let item = db::get_item(&conn, item_id)?
                 .ok_or_else(|| anyhow!("queue item #{item_id} not found"))?;
             if db::retry_item(&conn, item_id, use_cookies)? {
-                let ck_note = if use_cookies { " (cookies enabled)" } else { "" };
+                let ck_note = if use_cookies {
+                    " (cookies enabled)"
+                } else {
+                    ""
+                };
                 println!("Re-queued [#{item_id}] {}{ck_note}", item.title);
             } else {
                 println!(

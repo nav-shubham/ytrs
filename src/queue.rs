@@ -211,9 +211,8 @@ pub fn run_queue(
     if processed == 0 && !hit_quota {
         println!("Queue is empty.");
     } else if processed > 0 {
-        let summary = format!(
-            "Queue finished: {succeeded} done, {failed} failed, {remaining} remaining."
-        );
+        let summary =
+            format!("Queue finished: {succeeded} done, {failed} failed, {remaining} remaining.");
         println!("{summary}");
         telegram::notify_best_effort(tg, &format!("ytrs: {summary}"));
     }

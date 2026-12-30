@@ -87,7 +87,9 @@ pub fn parse_video_quality(raw: &str) -> Result<i64> {
         "audio" => Err(anyhow!(
             "'-q audio' was replaced in v2; use '--get audio' instead"
         )),
-        other => Err(anyhow!("invalid video quality '{other}'; expected 1080 or 720")),
+        other => Err(anyhow!(
+            "invalid video quality '{other}'; expected 1080 or 720"
+        )),
     }
 }
 
@@ -296,7 +298,10 @@ pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
 }
 
 /// Chooses exactly ONE caption track from yt-dlp `-J` metadata.
-pub fn choose_caption_track(info_json: &Value, preferred_lang: Option<&str>) -> Option<CaptionChoice> {
+pub fn choose_caption_track(
+    info_json: &Value,
+    preferred_lang: Option<&str>,
+) -> Option<CaptionChoice> {
     let manual = info_json.get("subtitles").and_then(Value::as_object);
     let auto = info_json
         .get("automatic_captions")
@@ -369,9 +374,7 @@ fn find_exact_key(map: Option<&serde_json::Map<String, Value>>, wanted: &str) ->
         return Some(wanted.to_string());
     }
     let lower = wanted.to_ascii_lowercase();
-    m.keys()
-        .find(|k| k.to_ascii_lowercase() == lower)
-        .cloned()
+    m.keys().find(|k| k.to_ascii_lowercase() == lower).cloned()
 }
 
 fn find_track_key(map: Option<&serde_json::Map<String, Value>>, wanted: &str) -> Option<String> {
