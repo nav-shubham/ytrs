@@ -46,7 +46,15 @@ pub fn run_doctor() -> Result<()> {
     println!("\nHome folder:");
     match home::load_home() {
         Ok(h) => {
-            println!("  [OK]   path   : {} (from {})", h.root.display(), h.root_source);
+            println!(
+                "  [OK]   path   : {} (from {})",
+                h.root.display(),
+                h.root_source
+            );
+            println!(
+                "  [OK]   config : quality={}, fragments={}, delay={}s",
+                h.config.default_quality, h.config.concurrent_fragments, h.config.delay_seconds
+            );
             if !check_home(&h) {
                 ok = false;
             }
@@ -194,9 +202,7 @@ fn check_tool(spec: &ToolSpec, override_path: Option<&Path>) -> bool {
         match parse_deno_major_minor(&version_line) {
             Some((major, minor)) if (major, minor) >= (2, 3) => {}
             Some((major, minor)) => {
-                println!(
-                    "         warn: Deno {major}.{minor} detected; Deno 2.3+ is recommended."
-                );
+                println!("         warn: Deno {major}.{minor} detected; Deno 2.3+ is recommended.");
                 return false;
             }
             None => {
