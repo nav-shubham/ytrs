@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -179,6 +180,121 @@ fn get_override<'a>(overrides: &'a ToolOverrides, label: &str) -> Option<&'a Pat
         "deno" => overrides.deno.as_deref(),
         _ => None,
     }
+}
+
+fn set_override(overrides: &mut ToolOverrides, label: &str, path: PathBuf) {
+    match label {
+        "yt-dlp" => overrides.yt_dlp = Some(path),
+        "ffmpeg" => overrides.ffmpeg = Some(path),
+        "ffprobe" => overrides.ffprobe = Some(path),
+        "deno" => overrides.deno = Some(path),
+        _ => {}
+    }
+}
+
+/// Discovers an external tool on PATH or in well-known per-OS install locations.
+/// Useful right after installation before the caller's shell refreshes PATH.
+pub fn discover_tool_path(label: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        format!("{label}.exe")
+    } else {
+        label.to_string()
+    };
+
+    if let Ok(found) = which::which(label) {
+        if found.is_file() {
+            return Some(found);
+        }
+    }
+
+    candidate_tool_paths(label, &exe_name)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+fn candidate_tool_paths(label: &str, exe_name: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            paths.push(home.join(".local").join("bin").join(exe_name));
+            if label == "deno" {
+                paths.push(home.join(".deno").join("bin").join(exe_name));
+            }
+        }
+        paths.push(PathBuf::from("/usr/local/bin").join(exe_name));
+        paths.push(PathBuf::from("/usr/bin").join(exe_name));
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            paths.push(local_app_data.join("Programs").join("ytrs").join(exe_name));
+            paths.push(
+                local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(exe_name),
+            );
+            if matches!(label, "ffmpeg" | "ffprobe") {
+                let pkgs = local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Packages");
+                if let Ok(entries) = fs::read_dir(&pkgs) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        if !name.starts_with("gyan.ffmpeg") {
+                            continue;
+                        }
+                        if let Ok(sub_entries) = fs::read_dir(entry.path()) {
+                            for sub in sub_entries.flatten() {
+                                let bin_candidate = sub.path().join("bin").join(exe_name);
+                                paths.push(bin_candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if label == "deno" {
+            if let Some(profile) = env::var_os("USERPROFILE").map(PathBuf::from) {
+                paths.push(profile.join(".deno").join("bin").join(exe_name));
+            }
+        }
+        if matches!(label, "ffmpeg" | "ffprobe") {
+            if let Some(pf) = env::var_os("ProgramFiles").map(PathBuf::from) {
+                paths.push(pf.join("ffmpeg").join("bin").join(exe_name));
+            }
+            paths.push(PathBuf::from(r"C:\ffmpeg\bin").join(exe_name));
+        }
+    }
+
+    paths
+}
+
+/// Populates `overrides` with discovered absolute paths for yt-dlp, ffmpeg, ffprobe, and deno.
+/// Existing overrides that still point to a file on disk are preserved.
+pub fn populate_tool_overrides(
+    overrides: &mut ToolOverrides,
+) -> Vec<(&'static str, Option<PathBuf>)> {
+    let mut results = Vec::with_capacity(TOOLS.len());
+    for spec in TOOLS {
+        if let Some(existing) = get_override(overrides, spec.label) {
+            if existing.is_file() {
+                results.push((spec.label, Some(existing.to_path_buf())));
+                continue;
+            }
+        }
+        let discovered = discover_tool_path(spec.label);
+        if let Some(ref p) = discovered {
+            set_override(overrides, spec.label, p.clone());
+        }
+        results.push((spec.label, discovered));
+    }
+    results
 }
 
 fn resolve_tool_path(exe_name: &str, override_path: Option<&Path>) -> Option<PathBuf> {

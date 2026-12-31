@@ -7,6 +7,22 @@ A lightweight Rust CLI YouTube download queue manager that wraps `yt-dlp`, desig
 - Prefers H.264/AAC MP4 for smooth playback on older hardware.
 - Embeds metadata, chapters, and JPEG thumbnails automatically, and strips SponsorBlock `sponsor` segments (without slow re-encoding).
 
+## One-Command Install
+
+**Windows 10/11 (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/nav-shubham/ytrs/main/install.ps1 | iex
+```
+
+**Linux Mint / Ubuntu:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nav-shubham/ytrs/main/install.sh | sh
+```
+
+Both installers verify SHA-256 checksums for `ytrs` and `yt-dlp`, install Deno and `ffmpeg` if missing, attach your shared home folder with `ytrs init` (saving absolute tool paths in `local.toml`), optionally schedule a daily `ytrs run`, and run `ytrs doctor`. They are safe to re-run and never duplicate PATH or schedule entries.
+
 ## Commands
 
 ```text

@@ -259,14 +259,25 @@ fn install_ctrlc_flag() -> Result<Arc<AtomicBool>> {
 fn cmd_init(folder: PathBuf) -> Result<()> {
     let home = home::init_home(&folder)
         .with_context(|| format!("failed to initialize home at {}", folder.display()))?;
-    let local_cfg = home::local_config_path()?;
+
+    let mut local = home::load_local_config().unwrap_or_default();
+    local.home = Some(home.root.clone());
+    let detected = doctor::populate_tool_overrides(&mut local.tools);
+    let local_cfg = home::save_local_config(&local)?;
 
     println!("Home initialized: {}", home.root.display());
     println!("  config.toml : {}", home.config_path().display());
     println!("  ytrs.db     : {}", home.db_path().display());
     println!("  downloads/  : {}", home.downloads_dir().display());
     println!("  .partial/   : {}", home.partial_dir().display());
-    println!("Local pointer : {}", local_cfg.display());
+    println!("Local config  : {}", local_cfg.display());
+    println!("Saved tool paths:");
+    for (label, path_opt) in detected {
+        match path_opt {
+            Some(p) => println!("  {label:<8}: {}", p.display()),
+            None => println!("  {label:<8}: not found"),
+        }
+    }
     Ok(())
 }
 

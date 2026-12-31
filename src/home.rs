@@ -243,8 +243,8 @@ pub fn resolve_home_root() -> Result<(PathBuf, String)> {
     ))
 }
 
-/// Creates or attaches `<folder>` as the shared home and updates `local.toml`.
-pub fn init_home(folder: &Path) -> Result<Home> {
+/// Creates or attaches `<folder>` without overwriting existing `config.toml` or `ytrs.db`.
+pub fn ensure_home_layout(folder: &Path) -> Result<(PathBuf, SharedConfig)> {
     fs::create_dir_all(folder)
         .with_context(|| format!("failed to create home folder {}", folder.display()))?;
     let root = fs::canonicalize(folder)
@@ -271,6 +271,13 @@ pub fn init_home(folder: &Path) -> Result<Home> {
 
     let db_path = root.join(DB_FILE);
     db::init_db(&db_path)?;
+
+    Ok((root, config))
+}
+
+/// Creates or attaches `<folder>` as the shared home and updates `local.toml`.
+pub fn init_home(folder: &Path) -> Result<Home> {
+    let (root, config) = ensure_home_layout(folder)?;
 
     let mut local = load_local_config().unwrap_or_default();
     local.home = Some(root.clone());
@@ -459,6 +466,50 @@ mod tests {
     fn sanitize_falls_back_when_empty() {
         assert_eq!(sanitize_folder_name("   ...  "), "playlist");
         assert_eq!(sanitize_folder_name(""), "playlist");
+    }
+
+    #[test]
+    fn ensure_home_layout_preserves_existing_config_and_db() {
+        let dir = std::env::temp_dir().join(format!("ytrs_init_keep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let custom_toml = "default_quality = \"1080\"\ndaily_quota = 9\n";
+        fs::write(dir.join(CONFIG_FILE), custom_toml).unwrap();
+
+        let conn = db::init_db(&dir.join(DB_FILE)).unwrap();
+        db::insert_item(
+            &conn,
+            &db::NewItem {
+                video_id: "keep1",
+                url: "https://youtu.be/keep1",
+                title: "Existing Video",
+                playlist: None,
+                outputs: "video",
+                quality: 720,
+                lang: None,
+                keep_sponsors: false,
+                use_cookies: false,
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let (_root, cfg) = ensure_home_layout(&dir).unwrap();
+        assert_eq!(cfg.default_quality, "1080");
+        assert_eq!(cfg.daily_quota, 9);
+        assert_eq!(
+            fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(),
+            custom_toml
+        );
+
+        let conn = db::init_db(&dir.join(DB_FILE)).unwrap();
+        let items = db::list_items(&conn, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "keep1");
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
