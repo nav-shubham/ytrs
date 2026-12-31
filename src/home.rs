@@ -34,6 +34,29 @@ fn default_skip_sponsors() -> bool {
     true
 }
 
+fn default_auto_repair() -> bool {
+    true
+}
+
+fn default_ytdlp_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_min_free_gb() -> u64 {
+    2
+}
+
+/// Validates a yt-dlp update channel (`stable` or `nightly`).
+pub fn validate_ytdlp_channel(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok("stable".to_string()),
+        "nightly" => Ok("nightly".to_string()),
+        other => Err(anyhow!(
+            "invalid yt-dlp channel '{other}'; expected 'stable' or 'nightly'"
+        )),
+    }
+}
+
 /// Shared config stored at `<home>/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedConfig {
@@ -51,6 +74,12 @@ pub struct SharedConfig {
     pub skip_sponsors: bool,
     #[serde(default)]
     pub notify_each_video: bool,
+    #[serde(default = "default_auto_repair")]
+    pub auto_repair: bool,
+    #[serde(default = "default_ytdlp_channel")]
+    pub ytdlp_channel: String,
+    #[serde(default = "default_min_free_gb")]
+    pub min_free_gb: u64,
 }
 
 impl Default for SharedConfig {
@@ -63,6 +92,9 @@ impl Default for SharedConfig {
             sub_lang: String::new(),
             skip_sponsors: default_skip_sponsors(),
             notify_each_video: false,
+            auto_repair: default_auto_repair(),
+            ytdlp_channel: default_ytdlp_channel(),
+            min_free_gb: default_min_free_gb(),
         }
     }
 }
@@ -74,6 +106,16 @@ pub struct TelegramConfig {
     pub chat_id: String,
 }
 
+/// Per-OS local update and self-repair state (stored only in local config).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalUpdateState {
+    pub last_auto_update: Option<String>,
+    pub prev_ytdlp: Option<String>,
+    pub ytdlp_channel: Option<String>,
+    #[serde(default)]
+    pub auto_repair_paused: bool,
+}
+
 /// Per-OS local config stored in the OS config directory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalConfig {
@@ -82,6 +124,8 @@ pub struct LocalConfig {
     pub tools: ToolOverrides,
     #[serde(default)]
     pub telegram: Option<TelegramConfig>,
+    #[serde(default)]
+    pub state: LocalUpdateState,
 }
 
 /// Optional per-OS tool binary path overrides (never stored in shared config).
@@ -381,7 +425,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_config_loads_with_v2_defaults() {
+    fn v1_config_loads_with_v2_and_v3_defaults() {
         let v1_toml = "default_quality = \"1080\"\nconcurrent_fragments = 2\ndelay_seconds = 3\n";
         let cfg: SharedConfig = toml::from_str(v1_toml).unwrap();
         assert_eq!(cfg.default_quality, "1080");
@@ -391,6 +435,9 @@ mod tests {
         assert_eq!(cfg.sub_lang, "");
         assert!(cfg.skip_sponsors);
         assert!(!cfg.notify_each_video);
+        assert!(cfg.auto_repair);
+        assert_eq!(cfg.ytdlp_channel, "stable");
+        assert_eq!(cfg.min_free_gb, 2);
     }
 
     #[test]

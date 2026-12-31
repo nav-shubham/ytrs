@@ -2,17 +2,20 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod cookies;
 mod db;
+mod disk;
 mod doctor;
+mod errors;
 mod home;
 mod queue;
 mod telegram;
 mod transcript;
+mod update;
 mod ytdlp;
 
 #[derive(Parser, Debug)]
@@ -113,8 +116,18 @@ enum Commands {
         /// Queue item ID to remove
         id: i64,
     },
-    /// Update yt-dlp using `yt-dlp -U` and print the new version
-    Update,
+    /// Update yt-dlp, Deno, and ytrs (or check versions / roll back yt-dlp)
+    Update {
+        /// Show installed and latest versions only
+        #[arg(long)]
+        check: bool,
+        /// Restore the previous yt-dlp version (pauses auto-repair until next manual update)
+        #[arg(long)]
+        rollback: bool,
+        /// yt-dlp update channel: stable or nightly
+        #[arg(long)]
+        channel: Option<String>,
+    },
     /// Manage per-OS local youtube.com cookies
     Cookies {
         #[command(subcommand)]
@@ -150,7 +163,19 @@ enum TelegramCommand {
     Off,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        if let Some(disk_err) = err.downcast_ref::<disk::DiskFullExit>() {
+            eprintln!("Error: {disk_err}");
+            return ExitCode::from(disk::DISK_FULL_EXIT_CODE as u8);
+        }
+        eprintln!("Error: {err:?}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -199,7 +224,15 @@ fn main() -> Result<()> {
             cookies,
         } => cmd_retry(id, failed, cookies),
         Commands::Remove { id } => cmd_remove(id),
-        Commands::Update => cmd_update(),
+        Commands::Update {
+            check,
+            rollback,
+            channel,
+        } => update::run_update(update::UpdateOptions {
+            check_only: check,
+            rollback,
+            channel,
+        }),
         Commands::Cookies { action } => match action {
             CookiesCommand::Import { file } => cookies::import_cookies(&file),
             CookiesCommand::Status => cookies::show_status(),
@@ -449,34 +482,4 @@ fn cmd_remove(id: i64) -> Result<()> {
         }
         None => Err(anyhow!("queue item #{id} not found")),
     }
-}
-
-fn cmd_update() -> Result<()> {
-    let local_cfg = home::load_local_config().unwrap_or_default();
-    let yt_dlp = doctor::require_tool(&local_cfg.tools, "yt-dlp")?;
-
-    if doctor::looks_like_system_ytdlp(&yt_dlp) {
-        println!(
-            "warn: {} looks like a system package; self-update requires the standalone binary.",
-            yt_dlp.display()
-        );
-    }
-
-    println!("Updating {} ...", yt_dlp.display());
-    let status = Command::new(&yt_dlp)
-        .arg("-U")
-        .status()
-        .with_context(|| format!("failed to run {} -U", yt_dlp.display()))?;
-
-    if !status.success() {
-        return Err(anyhow!("yt-dlp -U exited with {status}"));
-    }
-
-    let ver_out = Command::new(&yt_dlp)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("failed to query {} --version", yt_dlp.display()))?;
-    let ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
-    println!("yt-dlp version: {ver}");
-    Ok(())
 }

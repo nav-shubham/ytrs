@@ -1,4 +1,4 @@
-# ytrs (v2)
+# ytrs (v3)
 
 A lightweight Rust CLI YouTube download queue manager that wraps `yt-dlp`, designed for dual-boot **Windows + Linux** laptops sharing a single NTFS drive.
 
@@ -19,7 +19,7 @@ ytrs get <url> [--get video,audio,subs,transcript] [-q 1080|720] [--lang <code>]
 ytrs list [--status queued|downloading|done|failed]
 ytrs retry [id | --failed] [--cookies]
 ytrs remove <id>
-ytrs update
+ytrs update [--check | --rollback | --channel stable|nightly]
 ytrs cookies import <file> | status | remove
 ytrs telegram setup | test | off
 ```
@@ -50,6 +50,9 @@ daily_quota = 5           # distinct videos per local day, 0 = unlimited
 sub_lang = ""             # empty = video's original language
 skip_sponsors = true
 notify_each_video = false
+auto_repair = true        # auto-update yt-dlp once per 24h on repairable errors/warnings
+ytdlp_channel = "stable"  # stable or nightly
+min_free_gb = 2           # minimum free space buffer on the <home> drive (GiB)
 ```
 
 Each OS stores only the pointer to `<home>`, optional absolute tool overrides, and optional Telegram credentials in its private local config file (`0600` on Linux):
@@ -81,7 +84,7 @@ deno = "/home/user/.local/bin/deno"
 ```bash
 mkdir -p ~/.local/bin
 
-# 1. Official standalone yt-dlp (supports `ytrs update` / `yt-dlp -U`)
+# 1. Official standalone yt-dlp (supports `ytrs update [--check | --rollback | --channel stable|nightly]` / `yt-dlp -U`)
 curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
   -o ~/.local/bin/yt-dlp
 chmod +x ~/.local/bin/yt-dlp
@@ -140,6 +143,26 @@ ytrs telegram off     # disables notifications
 ```
 
 `ytrs` notifies on final failures, daily quota reached, run summary (`done` / `failed` / `remaining`), and each video when `notify_each_video = true`.
+
+## Self-Repair & Disk Space Guard
+
+- Every `video` or `audio` download runs a `-J` preflight with the same format arguments as the download.
+- Signature or `n` challenge warnings in preflight trigger repair before downloading so low-quality files are never saved as `done`.
+- Repairable errors (`Signature solving failed`, `n challenge solving failed`, `Unable to extract`, `Requested format is not available`, HTTP 403) check Deno, update `yt-dlp` (at most once per 24 hours per OS, paused after a rollback until the next manual update), send a Telegram message, and retry the item once without counting toward the 3 attempts.
+- Permanent per-video errors (private, deleted, members-only, age-restricted, region-blocked) fail immediately without updating.
+- Global stop errors (no network, HTTP 429, disk full) keep items queued without counting an attempt and stop the run.
+- Disk space guard requires `2 × estimate + min_free_gb` (or `min_free_gb` if unknown) on the drive holding `<home>` (skipped for `subs`/`transcript`-only items). On low disk space or out-of-space errors, partial files are kept, Telegram is notified, and `ytrs` exits with code **3**.
+
+## Updating
+
+```text
+ytrs update                        # update yt-dlp, Deno, and ytrs (reports ffmpeg version)
+ytrs update --check                # show installed and latest versions only
+ytrs update --rollback             # restore previous yt-dlp version & pause auto-repair
+ytrs update --channel stable|nightly
+```
+
+`ytrs` self-updates verify `SHA256SUMS`, back up the previous binary as `ytrs.old`, and never replace on a checksum mismatch.
 
 ## Scheduling `ytrs run`
 

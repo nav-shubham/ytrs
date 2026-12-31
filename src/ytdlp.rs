@@ -178,8 +178,94 @@ pub enum DownloadOutcome {
     Interrupted,
     Failed {
         stderr_tail: String,
+        stderr_full: String,
         code: Option<i32>,
     },
+}
+
+#[derive(Debug)]
+pub enum PreflightOutcome {
+    Ok {
+        json: Value,
+        warnings: String,
+        estimated_bytes: Option<u64>,
+    },
+    Failed {
+        stderr_tail: String,
+        stderr_full: String,
+        code: Option<i32>,
+    },
+}
+
+/// Returns the format selection arguments for a download mode.
+/// Shared by both preflight `-J` and the actual download command.
+pub fn build_format_args(mode: DownloadMode<'_>) -> Vec<String> {
+    match mode {
+        DownloadMode::Video { height, .. } => {
+            let h = if height >= 1080 { 1080 } else { 720 };
+            vec![
+                "-S".to_string(),
+                format!("res:{h},vcodec:h264,acodec:aac"),
+                "--merge-output-format".to_string(),
+                "mp4".to_string(),
+            ]
+        }
+        DownloadMode::Audio => vec!["-f".to_string(), "ba[ext=m4a]/ba".to_string()],
+        DownloadMode::SubsOnly { .. } | DownloadMode::TranscriptOnly { .. } => Vec::new(),
+    }
+}
+
+/// Runs `yt-dlp -J` with the exact same format arguments as the download.
+/// Captures both JSON output (for size estimate) and stderr (for warnings/errors).
+pub fn preflight_info(
+    yt_dlp: &Path,
+    ffmpeg: Option<&Path>,
+    cookies: Option<&Path>,
+    url: &str,
+    mode: DownloadMode<'_>,
+) -> Result<PreflightOutcome> {
+    let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-playlist".to_string(),
+        "--encoding".to_string(),
+        "utf-8".to_string(),
+        "-J".to_string(),
+    ];
+    if let Some(ff) = ffmpeg {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ff.display().to_string());
+    }
+    if let Some(ck) = cookies {
+        args.push("--cookies".to_string());
+        args.push(ck.display().to_string());
+    }
+    args.extend(build_format_args(mode));
+    args.push("--".to_string());
+    args.push(url.to_string());
+
+    let output = Command::new(yt_dlp)
+        .args(&args)
+        .output()
+        .with_context(|| format!("failed to run {}", yt_dlp.display()))?;
+
+    let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        let stderr_tail = last_lines(&stderr_full, MAX_STDERR_LINES);
+        return Ok(PreflightOutcome::Failed {
+            stderr_tail,
+            stderr_full,
+            code: output.status.code(),
+        });
+    }
+
+    let json: Value =
+        serde_json::from_slice(&output.stdout).context("failed to parse yt-dlp preflight JSON")?;
+    let estimated_bytes = crate::disk::estimate_download_size(&json);
+    Ok(PreflightOutcome::Ok {
+        json,
+        warnings: stderr_full,
+        estimated_bytes,
+    })
 }
 
 /// Builds the full yt-dlp argument list for a download/caption call.
@@ -220,14 +306,9 @@ pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
 
     match req.mode {
         DownloadMode::Video {
-            height,
-            embed_subs_lang,
+            embed_subs_lang, ..
         } => {
-            let h = if height >= 1080 { 1080 } else { 720 };
-            args.push("-S".to_string());
-            args.push(format!("res:{h},vcodec:h264,acodec:aac"));
-            args.push("--merge-output-format".to_string());
-            args.push("mp4".to_string());
+            args.extend(build_format_args(req.mode));
             args.push("--embed-metadata".to_string());
             args.push("--embed-chapters".to_string());
             args.push("--embed-thumbnail".to_string());
@@ -248,8 +329,7 @@ pub fn build_download_args(req: &DownloadRequest<'_>) -> Vec<String> {
             }
         }
         DownloadMode::Audio => {
-            args.push("-f".to_string());
-            args.push("ba[ext=m4a]/ba".to_string());
+            args.extend(build_format_args(req.mode));
             args.push("-x".to_string());
             args.push("--audio-format".to_string());
             args.push("m4a".to_string());
@@ -418,18 +498,7 @@ pub fn find_files_by_video_id(dir: &Path, video_id: &str, ext: &str) -> Result<V
 }
 
 pub fn is_sponsorblock_error(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("sponsorblock") || lower.contains("sponsor.ajay.app")
-}
-
-pub fn needs_cookies_hint(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("sign in to confirm")
-        || lower.contains("age-restricted")
-        || lower.contains("members-only")
-        || lower.contains("join this channel")
-        || lower.contains("login required")
-        || lower.contains("use --cookies")
+    crate::errors::is_sponsorblock_error(stderr)
 }
 
 /// Parses one stdout line emitted by yt-dlp with our progress/print templates.
@@ -958,6 +1027,7 @@ pub fn run_download(
         Some(make_progress_bar())
     };
     let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(MAX_STDERR_LINES);
+    let mut stderr_full: Vec<String> = Vec::new();
     let mut done_path: Option<PathBuf> = None;
     let mut last_downloaded: u64 = 0;
     let mut was_interrupted = false;
@@ -977,6 +1047,7 @@ pub fn run_download(
                             stderr_tail.pop_front();
                         }
                         stderr_tail.push_back(trimmed.to_string());
+                        stderr_full.push(trimmed.to_string());
                     }
                 }
             }
@@ -1021,6 +1092,7 @@ pub fn run_download(
                         stderr_tail.pop_front();
                     }
                     stderr_tail.push_back(trimmed.to_string());
+                    stderr_full.push(trimmed.to_string());
                 }
             }
         }
@@ -1036,6 +1108,7 @@ pub fn run_download(
 
     let status = exit_status.ok_or_else(|| anyhow!("lost exit status for yt-dlp"))?;
     let tail = stderr_tail.into_iter().collect::<Vec<_>>().join("\n");
+    let full = stderr_full.join("\n");
 
     if status.success() {
         if is_skip_download {
@@ -1047,22 +1120,27 @@ pub fn run_download(
                     filepath: Some(path),
                 });
             }
+            let msg = format!(
+                "yt-dlp exited 0 but output file was not found: {}",
+                path.display()
+            );
             return Ok(DownloadOutcome::Failed {
-                stderr_tail: format!(
-                    "yt-dlp exited 0 but output file was not found: {}",
-                    path.display()
-                ),
+                stderr_tail: msg.clone(),
+                stderr_full: msg,
                 code: status.code(),
             });
         }
+        let msg = "yt-dlp exited 0 but did not report final file path".to_string();
         return Ok(DownloadOutcome::Failed {
-            stderr_tail: "yt-dlp exited 0 but did not report final file path".to_string(),
+            stderr_tail: msg.clone(),
+            stderr_full: msg,
             code: status.code(),
         });
     }
 
     Ok(DownloadOutcome::Failed {
         stderr_tail: tail,
+        stderr_full: full,
         code: status.code(),
     })
 }

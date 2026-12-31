@@ -8,11 +8,15 @@ use std::time::{Duration, Instant};
 
 use crate::cookies;
 use crate::db::{self, InsertResult, Item, ItemFile, NewItem};
+use crate::disk::{self, DiskFullExit, SpaceCheck};
+use crate::errors::{self, ErrorClass, StopReason};
 use crate::home::{self, Home, TelegramConfig};
 use crate::telegram;
 use crate::transcript;
+use crate::update::{self, AutoRepairOutcome};
 use crate::ytdlp::{
     self, DownloadMode, DownloadOutcome, DownloadRequest, MetadataResult, OutputSet,
+    PreflightOutcome,
 };
 
 pub const LOCK_FILE: &str = ".ytrs.lock";
@@ -204,6 +208,17 @@ pub fn run_queue(
                 println!("Interrupted; item [#{}] returned to queued.", item.id);
                 break;
             }
+            ItemRunResult::StopRun(reason) => {
+                println!(
+                    "Stopped run due to {}; item [#{}] remains queued (no attempt counted).",
+                    reason.label(),
+                    item.id
+                );
+                break;
+            }
+            ItemRunResult::StopDiskFull(msg) => {
+                return Err(anyhow::Error::new(DiskFullExit(msg)));
+            }
         }
     }
 
@@ -256,6 +271,11 @@ pub fn run_single_item(
             println!("Interrupted; item [#{item_id}] returned to queued.");
             Ok(())
         }
+        ItemRunResult::StopRun(reason) => Err(anyhow!(
+            "stopped due to {}; item [#{item_id}] remains queued",
+            reason.label()
+        )),
+        ItemRunResult::StopDiskFull(msg) => Err(anyhow::Error::new(DiskFullExit(msg))),
         ItemRunResult::Failed => Err(anyhow!("download failed for item [#{item_id}]")),
     }
 }
@@ -272,6 +292,8 @@ enum ItemRunResult {
     Done,
     Failed,
     Interrupted,
+    StopRun(StopReason),
+    StopDiskFull(String),
 }
 
 fn process_item_with_retries(
@@ -315,6 +337,7 @@ fn process_item_with_retries(
         });
 
     let mut current_attempts = item.attempts;
+    let mut repair_retried = false;
     loop {
         if interrupted.load(Ordering::SeqCst) {
             return Ok(ItemRunResult::Interrupted);
@@ -375,8 +398,135 @@ fn process_item_with_retries(
                 db::requeue_after_interrupt(conn, item.id)?;
                 return Ok(ItemRunResult::Interrupted);
             }
+            Ok(AttemptResult::DiskShort {
+                available,
+                required,
+                estimate,
+            }) => {
+                db::requeue_after_interrupt(conn, item.id)?;
+                let est_txt = estimate
+                    .map(|e| format!(" (estimate {})", ytdlp::format_bytes_human(e)))
+                    .unwrap_or_else(|| " (estimate unknown)".to_string());
+                let msg = format!(
+                    "ytrs: low disk space on {}: need {}, have {}{est_txt}. \
+                     Stopping run; item [#{}] stays queued.",
+                    home.root.display(),
+                    ytdlp::format_bytes_human(required),
+                    ytdlp::format_bytes_human(available),
+                    item.id
+                );
+                eprintln!("{msg}");
+                telegram::notify_best_effort(tg, &msg);
+                return Ok(ItemRunResult::StopDiskFull(msg));
+            }
+            Ok(AttemptResult::Stop { reason, detail }) => {
+                db::requeue_after_interrupt(conn, item.id)?;
+                if reason == StopReason::DiskFull {
+                    let avail_note = disk::available_space(&home.root)
+                        .map(|a| format!(" (free: {})", ytdlp::format_bytes_human(a)))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "ytrs: disk full while downloading [#{}] {}{avail_note}. \
+                         Partial files kept; item stays queued.",
+                        item.id, item.title
+                    );
+                    eprintln!("{msg}");
+                    if let Some(last) = detail.lines().last() {
+                        eprintln!("       {last}");
+                    }
+                    telegram::notify_best_effort(tg, &msg);
+                    return Ok(ItemRunResult::StopDiskFull(msg));
+                }
+
+                let msg = format!(
+                    "ytrs: stopping run ({}) on [#{}] {}. Remaining items stay queued.",
+                    reason.label(),
+                    item.id,
+                    item.title
+                );
+                eprintln!("{msg}");
+                if let Some(last) = detail.lines().last() {
+                    eprintln!("       {last}");
+                }
+                telegram::notify_best_effort(tg, &msg);
+                return Ok(ItemRunResult::StopRun(reason));
+            }
+            Ok(AttemptResult::Skip { reason, detail }) => {
+                if !item.use_cookies && errors::needs_cookies_hint(&detail) {
+                    println!(
+                        "       hint: try cookies with: ytrs retry {} --cookies",
+                        item.id
+                    );
+                }
+                let err_msg = format!("skipped ({reason}): {}", last_line_or(&detail, &reason));
+                db::mark_failed(conn, item.id, &err_msg)?;
+                println!("[SKIP] [#{}] {} ({reason})", item.id, item.title);
+                telegram::notify_best_effort(
+                    tg,
+                    &format!("ytrs FAIL [#{}] {}: {err_msg}", item.id, item.title),
+                );
+                return Ok(ItemRunResult::Failed);
+            }
+            Ok(AttemptResult::Repair { reason, detail }) => {
+                if !repair_retried {
+                    match update::auto_repair_ytdlp(home, tg, &reason) {
+                        AutoRepairOutcome::Updated => {
+                            // Free retry: does not count toward MAX_ATTEMPTS.
+                            repair_retried = true;
+                            db::requeue_after_interrupt(conn, item.id)?;
+                            current_attempts = current_attempts.saturating_sub(1);
+                            println!(
+                                "[REPAIR] Retrying [#{}] once (not counted toward {MAX_ATTEMPTS} attempts)...",
+                                item.id
+                            );
+                            continue;
+                        }
+                        AutoRepairOutcome::Skipped(why) => {
+                            let err_msg = format!(
+                                "{reason} ({why}). Try `ytrs update --channel nightly` if the issue persists."
+                            );
+                            db::mark_failed(conn, item.id, &err_msg)?;
+                            println!("[FAIL] [#{}] {}", item.id, item.title);
+                            println!("       {err_msg}");
+                            telegram::notify_best_effort(
+                                tg,
+                                &format!("ytrs FAIL [#{}] {}: {reason}", item.id, item.title),
+                            );
+                            return Ok(ItemRunResult::Failed);
+                        }
+                        AutoRepairOutcome::Failed(why) => {
+                            let err_msg = format!(
+                                "{reason}; automatic yt-dlp update failed ({why}). Try `ytrs update --channel nightly`."
+                            );
+                            db::mark_failed(conn, item.id, &err_msg)?;
+                            println!("[FAIL] [#{}] {}", item.id, item.title);
+                            println!("       {err_msg}");
+                            if let Some(last) = detail.lines().last() {
+                                println!("       {last}");
+                            }
+                            telegram::notify_best_effort(
+                                tg,
+                                &format!("ytrs FAIL [#{}] {}: {reason}", item.id, item.title),
+                            );
+                            return Ok(ItemRunResult::Failed);
+                        }
+                    }
+                } else {
+                    let err_msg = format!(
+                        "{reason} persists after yt-dlp update. Try `ytrs update --channel nightly`."
+                    );
+                    db::mark_failed(conn, item.id, &err_msg)?;
+                    println!("[FAIL] [#{}] {}", item.id, item.title);
+                    println!("       {err_msg}");
+                    telegram::notify_best_effort(
+                        tg,
+                        &format!("ytrs FAIL [#{}] {}: {err_msg}", item.id, item.title),
+                    );
+                    return Ok(ItemRunResult::Failed);
+                }
+            }
             Ok(AttemptResult::Failed(err_summary)) | Err(err_summary) => {
-                if !item.use_cookies && ytdlp::needs_cookies_hint(&err_summary) {
+                if !item.use_cookies && errors::needs_cookies_hint(&err_summary) {
                     println!(
                         "       hint: sign-in/age/members error detected — try: ytrs retry {} --cookies",
                         item.id
@@ -419,6 +569,52 @@ enum AttemptResult {
     Done(Vec<ItemFile>),
     Interrupted,
     Failed(String),
+    Repair {
+        reason: String,
+        detail: String,
+    },
+    Skip {
+        reason: String,
+        detail: String,
+    },
+    Stop {
+        reason: StopReason,
+        detail: String,
+    },
+    DiskShort {
+        available: u64,
+        required: u64,
+        estimate: Option<u64>,
+    },
+}
+
+fn classify_failure_result(
+    stderr_tail: String,
+    stderr_full: &str,
+    code: Option<i32>,
+) -> AttemptResult {
+    match errors::classify_error(stderr_full) {
+        ErrorClass::Stop(reason) => AttemptResult::Stop {
+            reason,
+            detail: stderr_tail,
+        },
+        ErrorClass::Skip(reason) => AttemptResult::Skip {
+            reason,
+            detail: stderr_tail,
+        },
+        ErrorClass::Repair(reason) => AttemptResult::Repair {
+            reason,
+            detail: stderr_tail,
+        },
+        ErrorClass::Other => AttemptResult::Failed(format_failure(stderr_tail, code)),
+    }
+}
+
+fn last_line_or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(fallback)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,24 +632,66 @@ fn attempt_item_outputs(
     interrupted: &AtomicBool,
 ) -> std::result::Result<AttemptResult, String> {
     let mut recorded: Vec<ItemFile> = Vec::new();
+    let mut cached_info_json: Option<serde_json::Value> = None;
 
-    // Resolve caption track once from `-J` metadata when subs or transcript are requested.
-    let caption_choice = if outputs.subs || outputs.transcript {
-        let info = ytdlp::fetch_info_json(yt_dlp, ffmpeg, cookies_path, &item.url)
-            .map_err(|e| format!("{e:#}"))?;
-        let choice = ytdlp::choose_caption_track(&info, pref_lang);
-        if let Some(c) = &choice {
-            println!("       captions: {} (auto={})", c.lang, c.is_auto);
-        } else {
-            println!("       captions: none found (marking as no captions)");
-        }
-        choice
-    } else {
-        None
-    };
-
-    // 1. Video (optionally embedding chosen subs)
+    // 1. Video (preflight with video format args -> repair warning & disk check -> download)
     if outputs.video {
+        let preflight_mode = DownloadMode::Video {
+            height: item.quality,
+            embed_subs_lang: None,
+        };
+        let video_json =
+            match ytdlp::preflight_info(yt_dlp, ffmpeg, cookies_path, &item.url, preflight_mode)
+                .map_err(|e| format!("{e:#}"))?
+            {
+                PreflightOutcome::Failed {
+                    stderr_tail,
+                    stderr_full,
+                    code,
+                } => return Ok(classify_failure_result(stderr_tail, &stderr_full, code)),
+                PreflightOutcome::Ok {
+                    json,
+                    warnings,
+                    estimated_bytes,
+                } => {
+                    if let Some(reason) = errors::has_preflight_repair_warning(&warnings) {
+                        return Ok(AttemptResult::Repair {
+                            reason,
+                            detail: warnings,
+                        });
+                    }
+                    match disk::check_space(&home.root, estimated_bytes, home.config.min_free_gb)
+                        .map_err(|e| format!("{e:#}"))?
+                    {
+                        SpaceCheck::Short {
+                            available,
+                            required,
+                        } => {
+                            return Ok(AttemptResult::DiskShort {
+                                available,
+                                required,
+                                estimate: estimated_bytes,
+                            });
+                        }
+                        SpaceCheck::Ok { .. } => {}
+                    }
+                    json
+                }
+            };
+
+        let caption_choice = if outputs.subs || outputs.transcript {
+            let choice = ytdlp::choose_caption_track(&video_json, pref_lang);
+            if let Some(c) = &choice {
+                println!("       captions: {} (auto={})", c.lang, c.is_auto);
+            } else {
+                println!("       captions: none found (marking as no captions)");
+            }
+            choice
+        } else {
+            None
+        };
+        cached_info_json = Some(video_json);
+
         let embed_subs_lang = if outputs.subs {
             caption_choice.as_ref().map(|c| c.lang.as_str())
         } else {
@@ -483,8 +721,12 @@ fn attempt_item_outputs(
                 });
             }
             DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
-            DownloadOutcome::Failed { stderr_tail, code } => {
-                return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+            DownloadOutcome::Failed {
+                stderr_tail,
+                stderr_full,
+                code,
+            } => {
+                return Ok(classify_failure_result(stderr_tail, &stderr_full, code));
             }
             DownloadOutcome::Done { filepath: None } => {
                 return Ok(AttemptResult::Failed(
@@ -517,8 +759,55 @@ fn attempt_item_outputs(
         }
     }
 
-    // 2. Standalone audio
+    // 2. Standalone audio (preflight with audio format args -> repair warning & disk check -> download)
     if outputs.audio {
+        let audio_json = match ytdlp::preflight_info(
+            yt_dlp,
+            ffmpeg,
+            cookies_path,
+            &item.url,
+            DownloadMode::Audio,
+        )
+        .map_err(|e| format!("{e:#}"))?
+        {
+            PreflightOutcome::Failed {
+                stderr_tail,
+                stderr_full,
+                code,
+            } => return Ok(classify_failure_result(stderr_tail, &stderr_full, code)),
+            PreflightOutcome::Ok {
+                json,
+                warnings,
+                estimated_bytes,
+            } => {
+                if let Some(reason) = errors::has_preflight_repair_warning(&warnings) {
+                    return Ok(AttemptResult::Repair {
+                        reason,
+                        detail: warnings,
+                    });
+                }
+                match disk::check_space(&home.root, estimated_bytes, home.config.min_free_gb)
+                    .map_err(|e| format!("{e:#}"))?
+                {
+                    SpaceCheck::Short {
+                        available,
+                        required,
+                    } => {
+                        return Ok(AttemptResult::DiskShort {
+                            available,
+                            required,
+                            estimate: estimated_bytes,
+                        });
+                    }
+                    SpaceCheck::Ok { .. } => {}
+                }
+                json
+            }
+        };
+        if cached_info_json.is_none() {
+            cached_info_json = Some(audio_json);
+        }
+
         let outcome = run_with_sponsorblock_fallback(
             yt_dlp,
             ffmpeg,
@@ -539,8 +828,12 @@ fn attempt_item_outputs(
                 });
             }
             DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
-            DownloadOutcome::Failed { stderr_tail, code } => {
-                return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+            DownloadOutcome::Failed {
+                stderr_tail,
+                stderr_full,
+                code,
+            } => {
+                return Ok(classify_failure_result(stderr_tail, &stderr_full, code));
             }
             DownloadOutcome::Done { filepath: None } => {
                 return Ok(AttemptResult::Failed(
@@ -549,6 +842,40 @@ fn attempt_item_outputs(
             }
         }
     }
+
+    // Resolve caption track for standalone subs / transcript (skip disk space guard).
+    let caption_choice = if (outputs.subs && !outputs.video) || outputs.transcript {
+        let info = match cached_info_json {
+            Some(j) => j,
+            None => match ytdlp::preflight_info(
+                yt_dlp,
+                ffmpeg,
+                cookies_path,
+                &item.url,
+                DownloadMode::SubsOnly { lang: "" },
+            )
+            .map_err(|e| format!("{e:#}"))?
+            {
+                PreflightOutcome::Failed {
+                    stderr_tail,
+                    stderr_full,
+                    code,
+                } => return Ok(classify_failure_result(stderr_tail, &stderr_full, code)),
+                PreflightOutcome::Ok { json, .. } => json,
+            },
+        };
+        let choice = ytdlp::choose_caption_track(&info, pref_lang);
+        if !outputs.video {
+            if let Some(c) = &choice {
+                println!("       captions: {} (auto={})", c.lang, c.is_auto);
+            } else {
+                println!("       captions: none found (marking as no captions)");
+            }
+        }
+        choice
+    } else {
+        None
+    };
 
     // 3. Standalone subs (when video was NOT requested)
     if outputs.subs && !outputs.video {
@@ -581,8 +908,12 @@ fn attempt_item_outputs(
                     }
                 }
                 DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
-                DownloadOutcome::Failed { stderr_tail, code } => {
-                    return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+                DownloadOutcome::Failed {
+                    stderr_tail,
+                    stderr_full,
+                    code,
+                } => {
+                    return Ok(classify_failure_result(stderr_tail, &stderr_full, code));
                 }
             }
         } else {
@@ -629,8 +960,12 @@ fn attempt_item_outputs(
                     });
                 }
                 DownloadOutcome::Interrupted => return Ok(AttemptResult::Interrupted),
-                DownloadOutcome::Failed { stderr_tail, code } => {
-                    return Ok(AttemptResult::Failed(format_failure(stderr_tail, code)));
+                DownloadOutcome::Failed {
+                    stderr_tail,
+                    stderr_full,
+                    code,
+                } => {
+                    return Ok(classify_failure_result(stderr_tail, &stderr_full, code));
                 }
             }
         } else {

@@ -1,10 +1,11 @@
 [package]
 name = "ytrs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "CLI YouTube download queue manager wrapping yt-dlp"
 license = "MIT"
+repository = "https://github.com/nav-shubham/ytrs"
 
 [dependencies]
 anyhow = "1"
@@ -12,10 +13,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 directories = "6"
+fs4 = "1.1.1"
 indicatif = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
+self-replace = "1.5.1"
+semver = "1.0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.3"
 toml = "0.8"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 which = "7"

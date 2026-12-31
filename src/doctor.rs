@@ -4,7 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::disk;
 use crate::home::{self, Home, ToolOverrides};
+use crate::ytdlp;
 
 struct ToolSpec {
     label: &'static str,
@@ -53,8 +55,13 @@ pub fn run_doctor() -> Result<()> {
                 h.root_source
             );
             println!(
-                "  [OK]   config : quality={}, fragments={}, delay={}s",
-                h.config.default_quality, h.config.concurrent_fragments, h.config.delay_seconds
+                "  [OK]   config : quality={}, fragments={}, delay={}s, auto_repair={}, channel={}, min_free_gb={}",
+                h.config.default_quality,
+                h.config.concurrent_fragments,
+                h.config.delay_seconds,
+                h.config.auto_repair,
+                h.config.ytdlp_channel,
+                h.config.min_free_gb
             );
             if !check_home(&h) {
                 ok = false;
@@ -110,6 +117,27 @@ fn check_home(home: &Home) -> bool {
                 );
             }
             ok = false;
+        }
+    }
+
+    match disk::available_space(&home.root) {
+        Ok(avail) => {
+            let min_bytes = home.config.min_free_gb.saturating_mul(disk::GIB);
+            let avail_str = ytdlp::format_bytes_human(avail);
+            if avail < min_bytes {
+                println!(
+                    "  [WARN] free space  : {avail_str} (below min_free_gb={} GiB)",
+                    home.config.min_free_gb
+                );
+            } else {
+                println!(
+                    "  [OK]   free space  : {avail_str} (min {} GiB)",
+                    home.config.min_free_gb
+                );
+            }
+        }
+        Err(err) => {
+            println!("  [WARN] free space  : unable to query ({err:#})");
         }
     }
 
@@ -243,7 +271,23 @@ pub fn looks_like_system_ytdlp(path: &Path) -> bool {
     s == "/usr/bin/yt-dlp" || s.contains("/dist-packages/") || s.contains("/site-packages/")
 }
 
-fn parse_deno_major_minor(version_line: &str) -> Option<(u32, u32)> {
+/// Runs `<tool> <args>` and returns the first non-empty output line.
+pub fn query_tool_version(path: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new(path).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stdout
+        .lines()
+        .next()
+        .or_else(|| stderr.lines().next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn parse_deno_major_minor(version_line: &str) -> Option<(u32, u32)> {
     let ver = version_line
         .split_whitespace()
         .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
